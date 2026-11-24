@@ -76,6 +76,7 @@ static inline cudaError_t memAdviseCompat(const void* devPtr, size_t count, cuda
 #include <algorithm>
 #include <atomic>
 #include <cctype>
+#include <filesystem>
 #include <fstream>
 #include <functional>
 #include <condition_variable>
@@ -7032,48 +7033,18 @@ int main(int argc, char** argv) {
             return true;
         };
         auto ring = [&](int v) { return M.L[M.V[v].l].sliding && M.V[v].kv_cap < ctx; };
-        auto park_live = [&](const Snap& sn, const Park* keep) {
-            const double t0 = now(), G = 1073741824.0;
-            const int pos = sn.pos;
-            const size_t row_b = (size_t) KD * kv_elem_b, cc[4] = {KD, KD, C, C};
+        // the bytes a conversation parked at pos holds (its buffers, as park_take copies them)
+        auto park_need = [&](int pos) {
+            const size_t row_b = (size_t) KD * kv_elem_b;
             size_t need = drafter ? ik2::draft::context_bytes(drafter, pos) : 0;
             for (int v = 0; v < (int) M.V.size(); ++v)
                 need += (size_t) 3 * (2 * KD + 2 * C) * 4 + 2 * (size_t) (ring(v) ? std::min(pos, c.window) : pos) * row_b;
-            // (the same conversation parked at an earlier point: this one replaces it)
-            for (size_t i = 0; i < parks.size();)
-                if (parks[i].get() != keep && starts(parks[i]->ids, parks[i]->sig, hist, hist_sig) &&
-                    parks[i]->ids.size() <= (size_t) pos)
-                    parks.erase(parks.begin() + (long) i);
-                else
-                    ++i;
-            size_t held = 0;
-            for (auto& p : parks) held += p->bytes;
-            double free_b = ram_free_now();
-#ifdef _WIN32
-            // The model file's pages stay in the engine's working set after the load, though the weights are in
-            // VRAM, and Windows counts them as taken.  Handed back to its standby list (a page used again comes
-            // back from there) they are free for this - about the model's size.
-            if ((double) need > ((double) held + free_b - 4 * G) / 2 - (double) held && now() - park_trimmed > 60) {
-                park_trimmed = now();
-                SetProcessWorkingSetSize(GetCurrentProcess(), (SIZE_T) -1, (SIZE_T) -1);
-                free_b = ram_free_now();
-            }
-#endif
-            double room = ((double) held + free_b - 4 * G) / 2;
-            if (park_cap_gib > 0) room = std::min(room, park_cap_gib * G);
-            while (!parks.empty() && ((double) (held + need) > room || parks.size() >= kParkMax)) {
-                int lru = -1;
-                for (int i = 0; i < (int) parks.size(); ++i)
-                    if (parks[i].get() != keep && (lru < 0 || parks[i]->tick < parks[lru]->tick)) lru = i;
-                if (lru < 0) break;
-                held -= parks[lru]->bytes;
-                parks.erase(parks.begin() + lru);
-            }
-            if ((double) (held + need) > room || parks.size() >= kParkMax) {
-                std::fprintf(stderr, "ik2 slots: a conversation of %d tokens not kept (%.2f GiB; room for %.2f GiB)\n", pos,
-                             need / G, std::max(0.0, room - held) / G);
-                return;
-            }
+            return need;
+        };
+        // the held conversation at its snapshot sn, copied out (nullptr: no RAM for it)
+        auto park_take = [&](const Snap& sn) -> std::unique_ptr<Park> {
+            const int pos = sn.pos;
+            const size_t row_b = (size_t) KD * kv_elem_b, cc[4] = {KD, KD, C, C};
             auto p = std::make_unique<Park>();
             try {
                 p->ids.assign(hist.begin(), hist.begin() + pos);
@@ -7106,10 +7077,302 @@ int main(int argc, char** argv) {
                     ik2::draft::save_context(drafter, pos, p->draft.data());
                 }
             } catch (const std::bad_alloc&) {
+                for (auto& D : g_dev) CU(cudaStreamSynchronize(D.s));
+                return nullptr;
+            }
+            p->bytes = park_need(pos);
+            return p;
+        };
+        // IK2_SLOT_DIR (unset: off): the kept conversations outlive the engine, as MAYA_DS4_SLOT_KEEP's.  One that
+        // IK2_SLOT_KEEP / IK2_SLOT_RAM_GB push out of RAM is written to the folder instead of given up, the engine's
+        // end (QUIT) writes the one it holds and those in RAM, and a request that goes on from one in the folder
+        // reads it back (a copy off the SSD instead of reading its prompt again).  Each model keeps its own subfolder
+        // (a fingerprint of the model, the drafter, the context and the layout names it), so a swap to another model
+        // and back finds its conversations still there.  IK2_SLOT_GB (16) caps this model's subfolder - the least
+        // recently used goes first, never the one just written - and IK2_SLOT_DAYS (7) removes one unused that long
+        // at start, in every subfolder; an incomplete file (its size not its layout's) is removed too.
+        namespace fs = std::filesystem;
+        const std::string slot_root = getenv("IK2_SLOT_DIR") ? getenv("IK2_SLOT_DIR") : "";
+        const bool disk_on = park_on && !slot_root.empty();
+        const double slot_gb = getenv("IK2_SLOT_GB") ? std::max(0.0, std::atof(getenv("IK2_SLOT_GB"))) : 16.0;
+        const double slot_days = getenv("IK2_SLOT_DAYS") ? std::atof(getenv("IK2_SLOT_DAYS")) : 7.0;
+        struct DiskSlot {
+            std::string path;
+            std::vector<int> ids;
+            std::vector<uint64_t> sig;
+            uint64_t bytes = 0;   // (the file's)
+            int64_t used = 0;     // (its write time, seconds)
+        };
+        std::vector<DiskSlot> disk;
+        constexpr uint64_t kSlotMagic = 0x31544f4c53324b49ull;   // "IK2SLOT1"
+        auto fnv = [](uint64_t h, const void* p, size_t n) {
+            const uint8_t* b = (const uint8_t*) p;
+            for (size_t i = 0; i < n; ++i) h = (h ^ b[i]) * 1099511628211ull;
+            return h;
+        };
+        auto file_now = []() {
+            return (int64_t) std::chrono::duration_cast<std::chrono::seconds>(
+                       fs::file_time_type::clock::now().time_since_epoch()).count();
+        };
+        auto file_time = [](const std::string& f) {
+            std::error_code ec;
+            const auto t = fs::last_write_time(f, ec);
+            return ec ? (int64_t) 0 : (int64_t) std::chrono::duration_cast<std::chrono::seconds>(t.time_since_epoch()).count();
+        };
+        auto touch = [](const std::string& f) {
+            std::error_code ec;
+            fs::last_write_time(f, fs::file_time_type::clock::now(), ec);
+        };
+        std::string slot_dir;
+        uint64_t slot_ident = 1469598103934665603ull;
+        const size_t slot_nbuf = M.V.size() * 6 + (drafter ? 1 : 0);
+        auto slot_head_b = [&](size_t pos, size_t ns) { return (uint64_t) 24 + pos * 4 + ns * 8 + 4; };
+        auto slot_file_b = [&](size_t pos, size_t ns) {
+            return slot_head_b(pos, ns) + slot_nbuf * 8 + (uint64_t) park_need((int) pos);
+        };
+        auto disk_trim = [&](const std::string& keep) {
+            uint64_t total = 0;
+            for (auto& d : disk) total += d.bytes;
+            while (total > slot_gb * 1073741824.0) {
+                int lru = -1;
+                for (int i = 0; i < (int) disk.size(); ++i)
+                    if (disk[i].path != keep && (lru < 0 || disk[i].used < disk[lru].used)) lru = i;
+                if (lru < 0) break;
+                std::error_code ec;
+                fs::remove(disk[lru].path, ec);
+                total -= disk[lru].bytes;
+                disk.erase(disk.begin() + lru);
+            }
+        };
+        // a parked conversation into the folder (already there: only its time)
+        auto disk_put = [&](const Park& p) {
+            if (!disk_on || slot_dir.empty() || (int) p.ids.size() < kParkLeast) return;
+            const double t0 = now(), G = 1073741824.0;
+            uint64_t h = fnv(1469598103934665603ull, p.ids.data(), p.ids.size() * 4);
+            h = fnv(h, p.sig.data(), p.sig.size() * 8);
+            char nm[40];
+            std::snprintf(nm, sizeof nm, "%016llx.slot", (unsigned long long) h);
+            const std::string f = slot_dir + "/" + nm;
+            for (auto& d : disk)
+                if (d.path == f) {
+                    touch(f);
+                    d.used = file_now();
+                    return;
+                }
+            const std::string tmp = f + ".tmp";
+            bool ok = true;
+            {
+                std::ofstream o(tmp, std::ios::binary | std::ios::trunc);
+                const uint64_t mg = kSlotMagic;
+                const uint32_t pos = (uint32_t) p.ids.size(), ns = (uint32_t) p.sig.size(), nb = (uint32_t) slot_nbuf;
+                o.write((const char*) &mg, 8).write((const char*) &slot_ident, 8);
+                o.write((const char*) &pos, 4).write((const char*) &ns, 4);
+                o.write((const char*) p.ids.data(), (std::streamsize) pos * 4);
+                o.write((const char*) p.sig.data(), (std::streamsize) ns * 8);
+                o.write((const char*) &nb, 4);
+                auto wr = [&](const std::vector<uint8_t>& v) {
+                    const uint64_t n = v.size();
+                    o.write((const char*) &n, 8).write((const char*) v.data(), (std::streamsize) n);
+                };
+                for (size_t v = 0; v < M.V.size(); ++v) {
+                    for (int i = 0; i < 4; ++i) wr(p.h[v * 4 + i]);
+                    wr(p.kv_k[v]);
+                    wr(p.kv_v[v]);
+                }
+                if (drafter) wr(p.draft);
+                o.flush();
+                ok = (bool) o;
+            }
+            std::error_code ec;
+            if (ok) fs::rename(tmp, f, ec);
+            if (!ok || ec) {
+                fs::remove(tmp, ec);
+                std::fprintf(stderr, "ik2 slots: a conversation of %zu tokens not written to %s\n", p.ids.size(),
+                             slot_dir.c_str());
+                return;
+            }
+            // (the same conversation in the folder at an earlier point: this one replaces it)
+            for (size_t i = 0; i < disk.size();)
+                if (starts(disk[i].ids, disk[i].sig, p.ids, p.sig)) {
+                    fs::remove(disk[i].path, ec);
+                    disk.erase(disk.begin() + (long) i);
+                } else
+                    ++i;
+            DiskSlot d;
+            d.path = f;
+            d.ids = p.ids;
+            d.sig = p.sig;
+            d.bytes = slot_file_b(p.ids.size(), p.sig.size());
+            d.used = file_now();
+            disk.push_back(std::move(d));
+            disk_trim(f);
+            uint64_t total = 0;
+            for (auto& e : disk) total += e.bytes;
+            std::fprintf(stderr, "ik2 slots: wrote a conversation of %zu tokens (%.2f GiB) to disk in %.0f ms; %zu on disk, %.2f GiB\n",
+                         p.ids.size(), p.bytes / G, (now() - t0) * 1e3, disk.size(), total / G);
+        };
+        // a conversation in the folder back into RAM (nullptr: unreadable, or no RAM for it)
+        auto disk_read = [&](const DiskSlot& d) -> std::unique_ptr<Park> {
+            const int pos = (int) d.ids.size();
+            const size_t row_b = (size_t) KD * kv_elem_b, cc[4] = {KD, KD, C, C};
+            std::ifstream in(d.path, std::ios::binary);
+            in.seekg((std::streamoff) slot_head_b(d.ids.size(), d.sig.size()) - 4);
+            uint32_t nb = 0;
+            in.read((char*) &nb, 4);
+            if (!in || nb != slot_nbuf) return nullptr;
+            auto p = std::make_unique<Park>();
+            auto rd = [&](std::vector<uint8_t>& v, size_t want) {
+                uint64_t n = 0;
+                in.read((char*) &n, 8);
+                if (!in || n != want) return false;
+                v.resize(n);
+                in.read((char*) v.data(), (std::streamsize) n);
+                return (bool) in;
+            };
+            try {
+                p->ids = d.ids;
+                p->sig = d.sig;
+                p->h.resize(M.V.size() * 4);
+                p->kv_k.resize(M.V.size());
+                p->kv_v.resize(M.V.size());
+                for (int v = 0; v < (int) M.V.size(); ++v) {
+                    for (int i = 0; i < 4; ++i)
+                        if (!rd(p->h[v * 4 + i], 3 * cc[i] * 4)) return nullptr;
+                    const size_t n = (size_t) (ring(v) ? std::min(pos, c.window) : pos) * row_b;
+                    if (!rd(p->kv_k[v], n) || !rd(p->kv_v[v], n)) return nullptr;
+                }
+                if (drafter && !rd(p->draft, ik2::draft::context_bytes(drafter, pos))) return nullptr;
+            } catch (const std::bad_alloc&) {
+                return nullptr;
+            }
+            p->bytes = park_need(pos);
+            return p;
+        };
+        if (disk_on) {
+            // the fingerprint: the model's and the drafter's sizes and 16 samples of 64 KiB through each (a fine-tune
+            // of the same size differs there), the context, the window, the KV's type and the layout
+            auto sample = [&](const std::string& f) {
+                std::error_code ec;
+                const uint64_t sz = fs::file_size(f, ec);
+                if (ec) return;
+                slot_ident = fnv(slot_ident, &sz, 8);
+                std::ifstream in(f, std::ios::binary);
+                std::vector<char> buf(65536);
+                for (int i = 0; i < 16; ++i) {
+                    in.clear();
+                    in.seekg((std::streamoff) (sz > buf.size() ? (sz - buf.size()) / 15 * i : 0));
+                    in.read(buf.data(), (std::streamsize) buf.size());
+                    slot_ident = fnv(slot_ident, buf.data(), (size_t) in.gcount());
+                }
+            };
+            sample(model);
+            if (drafter) sample(draft_path);
+            const int64_t lay[] = {ctx, c.window, (int64_t) KD, (int64_t) C, (int64_t) kv_elem_b, (int64_t) M.V.size(),
+                                   drafter ? 1 : 0, 1};
+            slot_ident = fnv(slot_ident, lay, sizeof lay);
+            char sub[24];
+            std::snprintf(sub, sizeof sub, "%016llx", (unsigned long long) slot_ident);
+            slot_dir = slot_root + "/" + sub;
+            std::error_code ec;
+            fs::create_directories(slot_dir, ec);
+            if (ec) {
+                std::fprintf(stderr, "ik2 slots: cannot make %s - conversations are not kept on disk\n", slot_dir.c_str());
+                slot_dir.clear();
+            }
+            const int64_t fnow = file_now();
+            int dropped = 0;
+            for (const auto& sd : fs::directory_iterator(slot_root, ec)) {
+                if (!sd.is_directory()) continue;
+                const bool mine = sd.path().string() == slot_dir;
+                std::error_code e2;
+                for (const auto& e : fs::directory_iterator(sd.path(), e2)) {
+                    const std::string f = e.path().string();
+                    const bool old = slot_days > 0 && fnow - file_time(f) > slot_days * 86400;
+                    if (e.path().extension() == ".tmp" || (old && e.path().extension() == ".slot")) {
+                        fs::remove(f, e2);
+                        ++dropped;
+                        continue;
+                    }
+                    if (!mine || e.path().extension() != ".slot") continue;
+                    DiskSlot d;
+                    std::ifstream in(f, std::ios::binary);
+                    uint64_t mg = 0, id = 0;
+                    uint32_t pos = 0, ns = 0;
+                    in.read((char*) &mg, 8).read((char*) &id, 8).read((char*) &pos, 4).read((char*) &ns, 4);
+                    bool good = in && mg == kSlotMagic && id == slot_ident && pos > 0 && pos <= (uint32_t) ctx && ns <= pos;
+                    if (good) {
+                        d.ids.resize(pos);
+                        d.sig.resize(ns);
+                        in.read((char*) d.ids.data(), (std::streamsize) pos * 4);
+                        in.read((char*) d.sig.data(), (std::streamsize) ns * 8);
+                        good = (bool) in && fs::file_size(f, e2) == slot_file_b(pos, ns);
+                    }
+                    if (!good) {
+                        in.close();
+                        fs::remove(f, e2);
+                        ++dropped;
+                        continue;
+                    }
+                    d.path = f;
+                    d.bytes = slot_file_b(pos, ns);
+                    d.used = file_time(f);
+                    disk.push_back(std::move(d));
+                }
+                std::error_code e3;
+                if (!mine && fs::is_empty(sd.path(), e3)) fs::remove(sd.path(), e3);
+            }
+            disk_trim("");
+            uint64_t total = 0;
+            for (auto& d : disk) total += d.bytes;
+            if (!slot_dir.empty())
+                std::fprintf(stderr, "ik2 slots: %zu conversations on disk in %s (%.2f GiB)%s\n", disk.size(), slot_dir.c_str(),
+                             total / 1073741824.0, dropped ? (", " + std::to_string(dropped) + " old or incomplete removed").c_str() : "");
+        }
+        auto park_live = [&](const Snap& sn, const Park* keep) {
+            const double t0 = now(), G = 1073741824.0;
+            const int pos = sn.pos;
+            const size_t need = park_need(pos);
+            // (the same conversation parked at an earlier point: this one replaces it)
+            for (size_t i = 0; i < parks.size();)
+                if (parks[i].get() != keep && starts(parks[i]->ids, parks[i]->sig, hist, hist_sig) &&
+                    parks[i]->ids.size() <= (size_t) pos)
+                    parks.erase(parks.begin() + (long) i);
+                else
+                    ++i;
+            size_t held = 0;
+            for (auto& p : parks) held += p->bytes;
+            double free_b = ram_free_now();
+#ifdef _WIN32
+            // The model file's pages stay in the engine's working set after the load, though the weights are in
+            // VRAM, and Windows counts them as taken.  Handed back to its standby list (a page used again comes
+            // back from there) they are free for this - about the model's size.
+            if ((double) need > ((double) held + free_b - 4 * G) / 2 - (double) held && now() - park_trimmed > 60) {
+                park_trimmed = now();
+                SetProcessWorkingSetSize(GetCurrentProcess(), (SIZE_T) -1, (SIZE_T) -1);
+                free_b = ram_free_now();
+            }
+#endif
+            double room = ((double) held + free_b - 4 * G) / 2;
+            if (park_cap_gib > 0) room = std::min(room, park_cap_gib * G);
+            while (!parks.empty() && ((double) (held + need) > room || parks.size() >= kParkMax)) {
+                int lru = -1;
+                for (int i = 0; i < (int) parks.size(); ++i)
+                    if (parks[i].get() != keep && (lru < 0 || parks[i]->tick < parks[lru]->tick)) lru = i;
+                if (lru < 0) break;
+                held -= parks[lru]->bytes;
+                disk_put(*parks[lru]);   // (IK2_SLOT_DIR: into the folder instead of given up)
+                parks.erase(parks.begin() + lru);
+            }
+            if ((double) (held + need) > room || parks.size() >= kParkMax) {
+                std::fprintf(stderr, "ik2 slots: a conversation of %d tokens not kept (%.2f GiB; room for %.2f GiB)\n", pos,
+                             need / G, std::max(0.0, room - held) / G);
+                return;
+            }
+            auto p = park_take(sn);
+            if (!p) {
                 std::fprintf(stderr, "ik2 slots: a conversation of %d tokens not kept (no RAM for %.2f GiB)\n", pos, need / G);
                 return;
             }
-            p->bytes = need;
             p->tick = ++park_tick;
             parks.push_back(std::move(p));
             std::fprintf(stderr, "ik2 slots: kept a conversation of %d tokens (%.2f GiB) in %.0f ms; %zu kept, %.2f GiB\n",
@@ -7230,6 +7493,19 @@ int main(int argc, char** argv) {
             in >> cmd;
             if (cmd == "QUIT") {
                 pop_dump();
+                if (disk_on && !slot_dir.empty()) {
+                    // (IK2_SLOT_DIR: the conversations in RAM, the least recently used first, then the one held)
+                    const double t0 = now();
+                    std::sort(parks.begin(), parks.end(), [](const auto& x, const auto& y) { return x->tick < y->tick; });
+                    for (auto& p : parks) disk_put(*p);
+                    std::string e;
+                    int top = -1;
+                    for (int i = 0; i < (int) snaps.size(); ++i)
+                        if (snaps[i].pos >= 0 && (top < 0 || snaps[i].pos > snaps[top].pos)) top = i;
+                    if (top >= 0 && snaps[top].pos >= kParkLeast && vision_reclaim(e))
+                        if (auto p = park_take(snaps[top])) disk_put(*p);
+                    std::fprintf(stderr, "ik2 slots: %zu conversations on disk at the end (%.1f s)\n", disk.size(), now() - t0);
+                }
                 break;
             }
             // VLEND / VRECLAIM (between requests): the on-demand image encoder is about to start in the KV tails'
@@ -7307,7 +7583,7 @@ int main(int argc, char** argv) {
             size_t L = 0;   // (a picture's position is the same only with the same rows: its hash beside its token)
             auto hsig = [&](size_t i) { return i < hist_sig.size() ? hist_sig[i] : (uint64_t) 0; };
             while (L < hist.size() && L < ids.size() && hist[L] == ids[L] && hsig(L) == sig[L]) ++L;
-            if (park_on && (hist.size() >= (size_t) kParkLeast || !parks.empty())) {
+            if (park_on && (hist.size() >= (size_t) kParkLeast || !parks.empty() || !disk.empty())) {
                 int live = 0;   // what the state held gives this request (as below: L, or a snapshot at or before it)
                 if (L == hist.size() && (L < ids.size() || !last.empty())) live = (int) L;
                 else
@@ -7321,8 +7597,42 @@ int main(int argc, char** argv) {
                     if (p->ids.size() < ids.size() && (int) p->ids.size() > live + kParkGain &&
                         (!back || p->ids.size() > back->ids.size()) && starts(p->ids, p->sig, ids, sig))
                         back = p.get();
+                std::string pick;   // (IK2_SLOT_DIR: one in the folder that goes further than any in RAM)
+                if (disk_on) {
+                    size_t best = back ? back->ids.size() : (size_t) std::max(0, live + kParkGain);
+                    for (auto& d : disk)
+                        if (d.ids.size() < ids.size() && d.ids.size() > best && starts(d.ids, d.sig, ids, sig)) {
+                            pick = d.path;
+                            best = d.ids.size();
+                        }
+                }
                 if (top >= 0 && snaps[top].pos >= kParkLeast && snaps[top].pos > live + kParkGain)
                     park_live(snaps[top], back);
+                if (!pick.empty()) {
+                    const double t0 = now();
+                    std::unique_ptr<Park> got;
+                    for (size_t i = 0; i < disk.size(); ++i)
+                        if (disk[i].path == pick) {
+                            got = disk_read(disk[i]);
+                            if (got) {
+                                touch(pick);
+                                disk[i].used = file_now();
+                            } else {
+                                std::error_code ec;
+                                fs::remove(pick, ec);
+                                disk.erase(disk.begin() + (long) i);
+                                std::fprintf(stderr, "ik2 slots: a conversation on disk could not be read - removed\n");
+                            }
+                            break;
+                        }
+                    if (got) {
+                        std::fprintf(stderr, "ik2 slots: read a conversation of %zu tokens off disk in %.0f ms\n",
+                                     got->ids.size(), (now() - t0) * 1e3);
+                        park_restore(*got);
+                        L = hist.size();
+                        back = nullptr;
+                    }
+                }
                 if (back) {
                     park_restore(*back);
                     L = hist.size();
