@@ -767,8 +767,9 @@ def openai_to_messages(req: dict, deepseek: bool = False,
     tools = stable_tool_order([t.get("function", t) if isinstance(t, dict) and t.get("type") == "function" else t
                                for t in req.get("tools") or []] or None)
     tc = req.get("tool_choice")
+    none_tools = None
     if tc == "none":   # the tools stay declared to the client, but none is offered to the model
-        tools = None
+        none_tools, tools = tools, None   # (Inkling keeps them in its prompt: Service.prepare, "_none_tools")
     kwargs = {}
     # OpenAI Chat Completions: "reasoning_effort"; Responses style: "reasoning": {"effort": ...}
     reasoning = req.get("reasoning") if isinstance(req.get("reasoning"), dict) else {}
@@ -786,6 +787,8 @@ def openai_to_messages(req: dict, deepseek: bool = False,
         kwargs["_force_tool"] = ""
     elif tools and isinstance(tc, dict) and tc.get("type") == "function" and (tc.get("function") or {}).get("name"):
         kwargs["_force_tool"] = tc["function"]["name"]
+    if none_tools:
+        kwargs["_none_tools"] = none_tools
     return _late_system_to_user(_json_format_note(req, messages)), tools, kwargs
 
 
@@ -839,8 +842,9 @@ def anthropic_to_messages(req: dict, deepseek: bool = False,
     tools = [{"name": t["name"], "description": t.get("description", ""),
               "parameters": t.get("input_schema", {})} for t in req.get("tools") or []] or None
     tools = stable_tool_order(tools)   # DeepSeek renders tools at the prompt's head too
+    none_tools = None
     if isinstance(req.get("tool_choice"), dict) and req["tool_choice"].get("type") == "none":
-        tools = None
+        none_tools, tools = tools, None   # (as openai_to_messages: Inkling keeps them in its prompt)
     kwargs = {}
     # Anthropic: "thinking": {"type": "disabled"} or {"type": "enabled", "budget_tokens": N};
     # "output_config": {"effort": "low" | "medium" | "high"}
@@ -859,6 +863,8 @@ def anthropic_to_messages(req: dict, deepseek: bool = False,
         kwargs["_force_tool"] = ""
     elif tools and tc.get("type") == "tool" and tc.get("name"):
         kwargs["_force_tool"] = tc["name"]
+    if none_tools:
+        kwargs["_none_tools"] = none_tools
     return messages if deepseek else _late_system_to_user(messages), tools, kwargs
 
 

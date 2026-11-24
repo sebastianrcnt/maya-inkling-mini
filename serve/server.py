@@ -3754,7 +3754,18 @@ class Service:
                 noted = messages + [{"role": "user", "content": loop_guard.blocked_note(blocked)}]
             messages = self._collapse(messages) + noted[len(messages):]
         given, force = kwargs, kwargs.get("_force_tool")
-        kwargs = {k: v for k, v in kwargs.items() if k != "_force_tool"}
+        none_tools = kwargs.get("_none_tools")
+        kwargs = {k: v for k, v in kwargs.items() if k not in ("_force_tool", "_none_tools")}
+        no_call = None
+        if none_tools and not tools and force is None and getattr(self.template, "inkling", False):
+            # tool_choice "none": Inkling 2's template writes the tools at the prompt's head, so leaving them out made
+            # the prompt differ from the conversation's from its first tokens on (a client's compaction request read a
+            # 200K conversation again).  They stay written; a call's opening the model starts is turned into a text
+            # segment's (run / _sliced: "_no_call"), so no call comes out.
+            call = self.tok.encode("<|content_invoke_tool_json|>", parse_special=True)
+            text = self.tok.encode("<|content_text|>", parse_special=True)
+            if len(call) == 1 and len(text) == 1:
+                tools, no_call = none_tools, (call[0], text[0])
         if force is not None and tools:
             kwargs["enable_thinking"] = False
         own_level = kwargs.get("reasoning_effort")  # (the request's own level, before the run config's below)
@@ -3780,7 +3791,7 @@ class Service:
                 prefill = "<|message_model|>" + (force + "<|content_invoke_tool_json|>" if force else "")
             else:
                 prefill = CALL_START + (force if glm_calls else "\n" + (f"<function={force}>\n" if force else ""))
-        if not prefill and not tools and getattr(self.template, "inkling", False) and \
+        if not prefill and (not tools or no_call) and getattr(self.template, "inkling", False) and \
                 kwargs.get("effort_name") != "minimal" and \
                 (kwargs.get("enable_thinking") is False or kwargs.get("reasoning_effort") == "none"):
             # Inkling 2 has no switch for its thinking, only its effort level - and at the lowest ("none": 0.0) it
@@ -3799,6 +3810,8 @@ class Service:
             keep = self._keep_suffix(tools, kwargs)
             if keep is not None:                     # (+ what the model said before: stops_short's `seen`)
                 given["_blocked"] = {**(given["_blocked"] or {}), "_keep": keep + (loop_guard.said_before(asked),)}
+        if no_call is not None:   # (rides in "_blocked", which reaches run() on every API's path)
+            given["_blocked"] = {**(given["_blocked"] or {}), "_no_call": no_call}
         if getattr(self.template, "hy4", False) and getattr(self, "vision", None) is None:
             messages = hy4_tool_pictures_noted(messages)   # (a tool result's picture: a text note, not a 400)
         ids = self._as_written(self.render_ids(messages, tools, kwargs, prefill))   # (Qwen3.x: the model's own ids)
@@ -4385,6 +4398,8 @@ class Service:
         soft, think_end = (sampling or {}).get("_think_soft"), (sampling or {}).get("_think_end")
         soft_text = self._guard_piece() if isinstance(soft, int) and isinstance(think_end, int) else None
         tail_text = ""
+        # tool_choice "none" with the tools in the prompt (prepare): (call opening id, text opening id)
+        no_call = ((sampling or {}).get("_blocked") or {}).get("_no_call")
         while True:
             last0 = getattr(self.engine, "last", None)
             smp_call, n_call = guard.sampling(smp, len(produced), left) if guard is not None else (smp, left)
@@ -4392,8 +4407,12 @@ class Service:
                 self.engine.generate(cur, n_call, smp_call, cancel)
             slice_s, t0, cut, pausing, claimed = fair_slice_seconds(), None, False, False, False
             act, got, closed = None, 0, False           # the loop guard's action; this call's tokens; a soft close
+            swapped = False                             # the model opened a call under tool_choice "none"
             try:
                 for t in gen:
+                    if no_call is not None and t == no_call[0]:
+                        swapped = True
+                        break                           # (gen.close(): STOP + drain, still holding the FIFO)
                     if t is not None and t in self.stop_ids:   # (the caller may stop reading right at it)
                         self._note_written(ids, produced + [t], emb)   # (Qwen3.x: the next history in these ids)
                     if guard is None:
@@ -4444,6 +4463,19 @@ class Service:
                 fresh = getattr(self.engine, "last", None)
                 if fresh is not None and fresh is not last0:
                     segments.append(fresh)
+            if swapped:                                 # a text segment where it opened a call; on from there
+                while guard is not None and sent < len(produced):
+                    sent += 1
+                    yield produced[sent - 1]
+                produced.append(no_call[1])
+                sent = len(produced)
+                yield no_call[1]
+                print("[maya] tool_choice none: the model opened a tool call - written as text instead", flush=True)
+                if cancel.is_set() or self.stopping or len(produced) >= max_new:
+                    break
+                cur, left = list(ids) + produced, max_new - len(produced)
+                smp = self._resumed_sampling(sampling, produced)
+                continue
             if closed:                                  # the budget, at a sentence's or line's end: the thinking ends
                 later = len(produced) - soft
                 canon = self._closed_as_rendered(ids, produced, think_end)
@@ -4556,6 +4588,7 @@ class Service:
         # it takes (only max_tokens ends it, as any answer)
         blocked = dict((sampling or {}).get("_blocked") or {})
         keep = blocked.pop("_keep", None)           # (ids, thinks, seen): the answer may not end the turn short
+        blocked.pop("_no_call", None)               # (tool_choice "none" on Inkling: _sliced reads it)
         think_resume = (sampling or {}).get("_think_resume")   # (ids, thinks): a quoted marker inside the thinking
         think_restarts = 0                          # times the thinking was resumed in this answer
         said = []                                   # this engine call's text for the user (stops_short)

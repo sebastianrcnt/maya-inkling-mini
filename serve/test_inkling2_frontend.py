@@ -255,6 +255,19 @@ class Serving(unittest.TestCase):
         self.assertIn(EFFORT + "0" + END, tok.decode(eng.prompts[0]))   # (thinking off for a required call)
         self.assertEqual(got["calls"], [("get_weather", {"city": "Rome"})])
 
+    def test_no_tool_choice_keeps_the_prompt_head(self):
+        # tool_choice "none": the tools stay in the prompt (its head, as with "auto"), so the conversation's cache holds
+        svc, eng, _ = service(MODEL + TEXT + "Hi." + END)
+        answer(svc, {"messages": ASK, "tools": TOOLS})
+        answer(svc, {"messages": ASK, "tools": TOOLS, "tool_choice": "none"})
+        self.assertEqual(eng.prompts[0], eng.prompts[1])
+
+    def test_no_tool_choice_turns_a_call_into_text(self):
+        svc, eng, tok = service(MODEL + THINK + "Hmm." + END + call("get_weather", {"city": "Paris"}), "Notes." + END)
+        got = answer(svc, {"messages": ASK, "tools": TOOLS, "tool_choice": "none"})
+        self.assertEqual((got["calls"], got["content"], got["reasoning"]), ([], "Notes.", "Hmm."))
+        self.assertTrue(tok.decode(eng.prompts[-1]).endswith(TEXT))
+
     def test_pictures_are_refused_in_plain_words(self):
         svc, eng, _ = service("x")
         msgs, tools, kw = openai_to_messages({"messages": [PICTURE]})
