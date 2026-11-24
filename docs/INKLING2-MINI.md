@@ -39,7 +39,7 @@ cmake -S tools/vision -B build-vision -G Ninja -DCMAKE_BUILD_TYPE=Release -DLLAM
 cmake --build build-vision -j 24 --target maya-vision
 ```
 
-This build runs the encoder on the CPU. For the GPU add `-DSTRATA_VISION_CUDA=ON -DCMAKE_CUDA_ARCHITECTURES=86` and use the `ik2-mini-gpu-vision.json` config: the encoder then holds 1.3 GiB of VRAM and the context drops to 262,144.
+This build runs the encoder on the CPU. For the GPU add `-DSTRATA_VISION_CUDA=ON -DCMAKE_CUDA_ARCHITECTURES=86` and use the `ik2-mini-gpu-vision.json` config: the encoder then holds 1.3 GiB of VRAM and the context drops to 262,144. Or use `ik2-mini-vision-lend.json`, which keeps the drafter and the whole 262,144 context: the encoder gets its VRAM only while it reads a picture ([below](#images-on-the-gpu-beside-a-full-context)).
 
 ### 3. Get the weights and the tokenizer
 
@@ -72,7 +72,7 @@ To pick the card, set `CUDA_VISIBLE_DEVICES` before the command.
 
 ## Configs
 
-All 5 configs are in [`docs/inkling2-mini/`](inkling2-mini/). For details on the 8 GB card setup, see [An 8 GB card](#an-8-gb-card).
+All 6 configs are in [`docs/inkling2-mini/`](inkling2-mini/). For details on the 8 GB card setup, see [An 8 GB card](#an-8-gb-card).
 
 | Config | Context | Drafter | Image encoder | VRAM |
 |---|---:|---|---|---:|
@@ -80,6 +80,7 @@ All 5 configs are in [`docs/inkling2-mini/`](inkling2-mini/). For details on the
 | `ik2-mini-long.json` | 344,064 | no | CPU | 23.3 GiB at start, 23.6 at 340K tokens |
 | `ik2-mini-text.json` | 344,064 | no | none | the same |
 | `ik2-mini-gpu-vision.json` | 262,144 | no | GPU, 1.3 GiB | 23.7 GiB |
+| `ik2-mini-vision-lend.json` | 262,144 | yes | GPU, on demand (KV lent) | the same as `ik2-mini.json` |
 | `ik2-mini-8gb.json` | 16,384 | no | none | ~7 GiB (experts in host RAM) |
 
 **Check that every expert stays in VRAM.** The VRAM column is with nothing else on the card. If another program
@@ -109,6 +110,23 @@ With `--draft` the engine decides every step whether to draft. A window of B tok
 **Concurrent requests (`--parallel N`).** Passing `--parallel N` (`2` to `8`, single GPU, non-managed KV) in the config's `args` serves up to `N` requests at once (`READY ... multi=N`, `INFO ... parallel=N`). The 8 global-attention visits share one paged KV pool of `--max-context` tokens (256-token pages, reused across turns by prefix match and evicted LRU from idle slots when needed); waiting requests queue until a slot and pages are free. Each extra slot adds its own sliding-window KV ring (~240 MiB at `--chunk 2048` or ~120 MiB at `--chunk 512`, FP8) plus ~48 MiB for the multi-slot CUDA graphs. On a 24 GB card, `--parallel 4` at 262,144 tokens stays resident without a drafter; with `--draft`, use `--chunk 512` and `IK2_DRAFT_CTX=8192` (or lower `--max-context` as the startup note suggests). When only one slot is decoding, `--draft` still speculates on that slot; when 2 or more decode together, they share one batched CUDA graph per batch size.
 
 **Keeping conversations in host RAM (`IK2_SLOT_KEEP`).** On the default `--parallel 1` path, `IK2_SLOT_KEEP` (default `8`, `0` to turn off) parks a displaced conversation of 2,048+ tokens in host RAM before another request (for example an agent's side summary, sub-agent, or image caption) overwrites VRAM. It saves the global KV rows, sliding windows, conv histories, and drafter context (`IK2_SLOT_RAM_GB` caps memory; default is half of free RAM above a 4 GiB reserve). When the original conversation comes back, its prefix is copied back instead of re-prefilled: on an RTX 4090, a 54.5K-token chat takes 1.15 GiB of RAM and restores in ~70 ms (turn in 0.5 to 0.7 s against 12.6 s to re-read the prompt) with identical greedy tokens and full drafter speed.
+
+### Images on the GPU beside a full context
+
+`ik2-mini-vision-lend.json` runs the image encoder on the GPU without giving up the drafter or any context. The server starts `maya-vision` only when a new picture arrives (`"gpu": true, "resident": false`), measures what the encoder needs and asks the engine for that much VRAM (`VLEND`, the same protocol as GLM's). The engine lends the tails of the 8 full-attention visits' K and V buffers: it copies those rows to pinned host RAM, unmaps their physical memory and the encoder runs in it. Afterwards (`VRECLAIM`) it maps new memory at the same virtual addresses and copies the rows back. The addresses never change, so the captured CUDA graphs stay valid, and the cache keeps its contents however long the conversation is. The buffers are allocated with CUDA's virtual memory API (`cuMemAddressReserve` / `cuMemCreate` / `cuMemMap`), a head and a lendable tail each.
+
+It turns itself on when the server asks for it (`MAYA_GLM_VISION_LEND_MB`, the name the server already uses for GLM) on one GPU with `--parallel 1` and no managed KV; anything else keeps today's behaviour. `IK2_VISION_LEND=0` turns it off. The startup log says `NOTE vision lending: N MiB of the full layers' KV tails` and `INFO ... vision_lend=` gives the bytes. It needs that much pinned host RAM (1.5 GiB for `mmproj-BF16`). The AMD (HIP) build leaves it out.
+
+On one RTX 3090 (UD-Q4_K_XL, FP8 KV, drafter on, 262,144 context), against the CPU encoder of `ik2-mini.json` on a Ryzen 5 5600X:
+
+| A new image | CPU encoder | GPU, lent KV |
+|---|---:|---:|
+| 512 x 512 | 2.0 s | 1.3 s |
+| 1024 x 768 | 6.8 s | 1.6 s |
+| 1536 x 1536 | 28.4 s | 2.1 s |
+| the same image again (cached) | 0.7 s | 0.7 s |
+
+Decode stays at 128 tok/s and VRAM at 23,559 MiB. A 180,019-token conversation with an image request between two of its turns answered its next question in 0.6 s with the whole prefix still cached (`cache_n` 180,019) and the same answer: the lent rows come back intact.
 
 The tensor core expert kernels are on by default; `IK2_EXPERT_MMA=0` in `env` switches back to the scalar ones, which give the same logits bit for bit as the older builds. Every setting is listed in [SETTINGS.md](SETTINGS.md).
 

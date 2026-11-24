@@ -58,7 +58,7 @@ python serve/server.py --engine maya --config docs/inkling2-mini/ik2-mini.json -
 
 For an **AMD GPU (HIP)**, configure with `-DSTRATA_ENABLE_HIP=ON -DSTRATA_HIP_IK2_SPIKE=ON -DSTRATA_PREFILL_MMQ=ON` and your `AMDGPU_TARGETS` / `CMAKE_HIP_ARCHITECTURES` (for example `gfx1201`). See the [guide](docs/INKLING2-MINI.md#quick-start) for Windows MSVC and AMD HIP build flags.
 
-Then talk to `http://127.0.0.1:18000/v1` with any OpenAI or Anthropic client, model `inkling-2-mini`. There are 5 configs in [`docs/inkling2-mini/`](docs/inkling2-mini/): the default (`ik2-mini.json`: DSpark drafter, 262K context, CPU vision), longest context (`ik2-mini-long.json`: 344K, no drafter), text only (`ik2-mini-text.json`), GPU vision (`ik2-mini-gpu-vision.json`), and 8 GB GPUs (`ik2-mini-8gb.json`: 16K context, ~41 tok/s). Add `"--parallel", "4"` to `args` in a config to serve concurrent requests.
+Then talk to `http://127.0.0.1:18000/v1` with any OpenAI or Anthropic client, model `inkling-2-mini`. There are 6 configs in [`docs/inkling2-mini/`](docs/inkling2-mini/): the default (`ik2-mini.json`: DSpark drafter, 262K context, CPU vision), longest context (`ik2-mini-long.json`: 344K, no drafter), text only (`ik2-mini-text.json`), GPU vision (`ik2-mini-gpu-vision.json`), GPU vision beside the drafter and the full 262K context (`ik2-mini-vision-lend.json`: the KV cache lends the encoder its VRAM while it reads a picture), and 8 GB GPUs (`ik2-mini-8gb.json`: 16K context, ~41 tok/s). Add `"--parallel", "4"` to `args` in a config to serve concurrent requests.
 
 ## Why it's faster than llama.cpp
 
@@ -80,7 +80,7 @@ The engine computes the model the GGUF holds, no pruning and no requantizing. On
 * It reads `UD-Q4_K_XL` only. `UD-Q8_K_XL` keeps the last 4 layers' experts in BF16 and the engine doesn't load them.
 * Decode slows down with depth, because 8 of the 48 layer visits attend over the full prefix: 16 KB of cache per token of context is read for every new token.
 * The drafter helps code, edits and structured text. On free prose it accepts about 2 tokens per window and the engine mostly decodes plain.
-* The image encoder runs on the CPU in the default configs. A new image takes about 4.5 s on a 48-core EPYC, the same image again 0.5 s.
+* The image encoder runs on the CPU in the default configs. A new image takes about 4.5 s on a 48-core EPYC, the same image again 0.5 s. `ik2-mini-vision-lend.json` runs it on the GPU in VRAM lent by the KV cache: about 1.3 to 2.1 s a new image on an RTX 3090.
 * Tested hardware: Linux on RTX 3090 (with `gpu-unlock`, Ubuntu 22.04, driver 610.43) and AMD RX 9070 XT (`gfx1201`, ROCm 10.2.0 via HIP); Windows 11 (MSVC + CUDA 13.5) on RTX 4090, RTX 5090, RTX 5070 Laptop 8 GB, and dual RTX 5080 + RTX 4060 Ti. On `main`, the AMD HIP build uses the compatibility / emulated matrix-core path.
 
 ## About this repo

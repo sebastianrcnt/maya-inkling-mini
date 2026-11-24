@@ -472,7 +472,139 @@ void place_tails(bool host) {
     std::fprintf(stderr, "scratch tails: %.3f GiB moved to %s\n", double(parked_bytes) / (1ULL << 30),
                  host ? "host" : "GPU");
 }
+// ---- on-demand vision (serve VLEND / VRECLAIM): the full layers' K / V are mapped through CUDA's virtual memory
+// API in two pieces, a head and a tail.  VLEND copies every tail to pinned host memory and releases its physical
+// pages, so the image encoder (a separate process) can start in that memory; VRECLAIM maps new pages at the same
+// addresses and copies the rows back.  The addresses never change, so the captured CUDA graphs stay valid, and the
+// cache's contents are kept whatever the conversation's length.  Asked for by the server through
+// MAYA_GLM_VISION_LEND_MB (one GPU, --parallel 1, no managed KV).  IK2_VISION_LEND=0: off.
+#if !defined(STRATA_USE_HIP)   // CUDA virtual memory management (driver API); the HIP build leaves lending out
+#include <cuda.h>
+#endif
+size_t g_lend_tail = 0;   // bytes each full-layer K / V buffer lends (0: off)
+#if !defined(STRATA_USE_HIP)
+struct LendBuf {
+    char* base = nullptr;
+    size_t total = 0, head = 0;
+    CUmemGenericAllocationHandle tail_h = 0;
+    bool mapped = true;
+};
+std::vector<LendBuf> g_lend_bufs;
+uint8_t* g_lend_host = nullptr;
+size_t g_lend_gran = 0;
+bool g_lent = false;
+struct VmmFns {
+    decltype(&cuMemGetAllocationGranularity) gran = nullptr;
+    decltype(&cuMemAddressReserve) reserve = nullptr;
+    decltype(&cuMemCreate) create = nullptr;
+    decltype(&cuMemMap) map = nullptr;
+    decltype(&cuMemSetAccess) access = nullptr;
+    decltype(&cuMemUnmap) unmap = nullptr;
+    decltype(&cuMemRelease) release = nullptr;
+} g_vmm;
+bool vmm_load() {
+    if (g_vmm.release) return true;
+    auto get = [](const char* n, void** f) {
+        cudaDriverEntryPointQueryResult q{};
+        return cudaGetDriverEntryPoint(n, f, cudaEnableDefault, &q) == cudaSuccess && q == cudaDriverEntryPointSuccess && *f;
+    };
+    return get("cuMemGetAllocationGranularity", (void**) &g_vmm.gran) && get("cuMemAddressReserve", (void**) &g_vmm.reserve) &&
+           get("cuMemCreate", (void**) &g_vmm.create) && get("cuMemMap", (void**) &g_vmm.map) &&
+           get("cuMemSetAccess", (void**) &g_vmm.access) && get("cuMemUnmap", (void**) &g_vmm.unmap) &&
+           get("cuMemRelease", (void**) &g_vmm.release);
+}
+CUmemAllocationProp vmm_prop() {
+    int dev = 0;
+    CU(cudaGetDevice(&dev));
+    CUmemAllocationProp pr{};
+    pr.type = CU_MEM_ALLOCATION_TYPE_PINNED;
+    pr.location.type = CU_MEM_LOCATION_TYPE_DEVICE;
+    pr.location.id = dev;
+    return pr;
+}
+bool vmm_map(char* at, size_t n, CUmemGenericAllocationHandle* h_out) {
+    CUmemAllocationProp pr = vmm_prop();
+    CUmemGenericAllocationHandle h = 0;
+    if (g_vmm.create(&h, n, &pr, 0) != CUDA_SUCCESS) return false;
+    if (g_vmm.map((CUdeviceptr) at, n, 0, h, 0) != CUDA_SUCCESS) {
+        g_vmm.release(h);
+        return false;
+    }
+    CUmemAccessDesc ad{};
+    ad.location = pr.location;
+    ad.flags = CU_MEM_ACCESS_FLAGS_PROT_READWRITE;
+    if (g_vmm.access((CUdeviceptr) at, n, &ad, 1) != CUDA_SUCCESS) {
+        g_vmm.unmap((CUdeviceptr) at, n);
+        g_vmm.release(h);
+        return false;
+    }
+    *h_out = h;
+    return true;
+}
+// a full layer's K or V of n bytes, its last g_lend_tail bytes lendable
+void* kv_lend_alloc(size_t n) {
+    const size_t total = (n + g_lend_gran - 1) / g_lend_gran * g_lend_gran;
+    LendBuf b;
+    b.total = total;
+    b.head = total - g_lend_tail;
+    CUdeviceptr va = 0;
+    if (g_vmm.reserve(&va, total, g_lend_gran, 0, 0) != CUDA_SUCCESS) die("VLEND: cannot reserve the KV's addresses");
+    b.base = (char*) va;
+    CUmemGenericAllocationHandle hh = 0;   // (the head's pages are never released: its handle is not kept)
+    if (b.head && !vmm_map(b.base, b.head, &hh)) die("VLEND: cannot map the KV's head");
+    if (!vmm_map(b.base + b.head, g_lend_tail, &b.tail_h)) die("VLEND: cannot map the KV's tail");
+    g_lend_bufs.push_back(b);
+    return b.base;
+}
+bool vision_lend(size_t& lent, std::string& err) {
+    lent = 0;
+    if (g_lend_bufs.empty()) { err = "this engine was started without vision lending"; return false; }
+    if (g_lent) { lent = g_lend_tail * g_lend_bufs.size(); return true; }
+    const size_t all = g_lend_tail * g_lend_bufs.size();
+    if (!g_lend_host && cudaHostAlloc((void**) &g_lend_host, all, cudaHostAllocDefault) != cudaSuccess) {
+        g_lend_host = nullptr;
+        err = "no pinned host memory for the lent rows";
+        return false;
+    }
+    CU(cudaDeviceSynchronize());
+    for (size_t i = 0; i < g_lend_bufs.size(); ++i)
+        CU(cudaMemcpyAsync(g_lend_host + i * g_lend_tail, g_lend_bufs[i].base + g_lend_bufs[i].head, g_lend_tail,
+                           cudaMemcpyDeviceToHost, 0));
+    CU(cudaDeviceSynchronize());
+    for (auto& b : g_lend_bufs) {
+        if (g_vmm.unmap((CUdeviceptr) (b.base + b.head), g_lend_tail) != CUDA_SUCCESS || g_vmm.release(b.tail_h) != CUDA_SUCCESS)
+            die("VLEND: cannot release the KV's tail");
+        b.mapped = false;
+    }
+    g_lent = true;
+    lent = all;
+    return true;
+}
+bool vision_reclaim(std::string& err) {
+    if (!g_lent) return true;
+    for (auto& b : g_lend_bufs) {
+        if (b.mapped) continue;
+        if (!vmm_map(b.base + b.head, g_lend_tail, &b.tail_h)) {
+            err = "the encoder's memory is not free yet";
+            return false;
+        }
+        b.mapped = true;
+    }
+    for (size_t i = 0; i < g_lend_bufs.size(); ++i)
+        CU(cudaMemcpyAsync(g_lend_bufs[i].base + g_lend_bufs[i].head, g_lend_host + i * g_lend_tail, g_lend_tail,
+                           cudaMemcpyHostToDevice, 0));
+    CU(cudaDeviceSynchronize());
+    g_lent = false;
+    return true;
+}
+#else
+bool vision_lend(size_t& lent, std::string& err) { lent = 0; err = "vision lending needs CUDA"; return false; }
+bool vision_reclaim(std::string&) { return true; }
+#endif
 template <class T> T* kv_alloc(size_t n, bool sliding) {
+    #if !defined(STRATA_USE_HIP)
+    if (!sliding && g_lend_tail) return (T*) kv_lend_alloc(n * sizeof(T));
+#endif
     if (sliding || !g_kv_managed) return dalloc<T>(n);
     T* ptr = nullptr;
     CU(cudaMallocManaged(&ptr, n * sizeof(T)));
@@ -5026,6 +5158,32 @@ int main(int argc, char** argv) {
         g_kv_pt_d = dalloc<int>((size_t) g_parallel * g_kv_max_pages);
         CU(cudaMemset(g_kv_pt_d, 0, (size_t) g_parallel * g_kv_max_pages * sizeof(int)));
     }
+#if !defined(STRATA_USE_HIP)
+    {   // vision lending: each full layer's K and V lend an equal tail (see kv_lend_alloc)
+        const char* want_s = getenv("MAYA_GLM_VISION_LEND_MB");
+        const bool off = getenv("IK2_VISION_LEND") && !atoi(getenv("IK2_VISION_LEND"));
+        const size_t want = want_s ? (size_t) std::max(0, atoi(want_s)) << 20 : 0;
+        if (want && !off && g_parallel == 1 && n_gpu == 1 && !g_kv_managed && vmm_load()) {
+            int n_full = 0;
+            for (int v = 0; v < c.n_visit; ++v) {
+                int l;
+                if (c.n_pass == 1 || v < c.core0) l = v;
+                else if (v < c.core0 + c.n_pass * n_core) l = c.core0 + (v - c.core0) % n_core;
+                else l = v - (c.n_pass - 1) * n_core;
+                n_full += M.L[l].sliding ? 0 : 1;
+            }
+            CUmemAllocationProp pr = vmm_prop();
+            if (n_full && g_vmm.gran(&g_lend_gran, &pr, CU_MEM_ALLOC_GRANULARITY_MINIMUM) == CUDA_SUCCESS) {
+                const size_t per = (want + 2 * n_full - 1) / (2 * n_full);
+                g_lend_tail = (per + g_lend_gran - 1) / g_lend_gran * g_lend_gran;
+                const size_t buf = (size_t) ctx * KD * (g_kv_fp8 ? 1 : 2);
+                if (g_lend_tail + g_lend_gran > buf) g_lend_tail = 0;   // (a context too short to lend that much)
+            }
+            std::printf("NOTE vision lending: %s\n", g_lend_tail ? (std::to_string((g_lend_tail * 2 * n_full) >> 20) +
+                        " MiB of the full layers' KV tails").c_str() : "off (the KV is too small)");
+        }
+    }
+#endif
     M.V.resize(c.n_visit);
     for (int v = 0; v < c.n_visit; ++v) {
         Visit& Vi = M.V[v];
@@ -6700,7 +6858,14 @@ int main(int argc, char** argv) {
             eos_ids.push_back(199999);   // (Inkling 2's <|endoftext|>)
         }
         if (serve_maya) {
-            std::printf("INFO engine=ik2 engine_kind=ik2 model=Inkling-2 kv=%s ctx=%d gpus=%d resident=%d\n", g_kv_fp8 ? "fp8" : "f16", ctx, n_gpu, g_fast ? 1 : 0);
+            {
+                size_t vl = 0;
+#if !defined(STRATA_USE_HIP)
+                vl = g_lend_tail * g_lend_bufs.size();
+#endif
+                std::printf("INFO engine=ik2 engine_kind=ik2 model=Inkling-2 kv=%s ctx=%d gpus=%d resident=%d vision_lend=%zu\n",
+                            g_kv_fp8 ? "fp8" : "f16", ctx, n_gpu, g_fast ? 1 : 0, vl);
+            }
             std::printf("READY %d stop\n", ctx);
         } else {
             std::printf("@READY ctx %d\n", ctx);
@@ -6754,6 +6919,18 @@ int main(int argc, char** argv) {
             if (cmd == "QUIT") {
                 pop_dump();
                 break;
+            }
+            // VLEND / VRECLAIM (between requests): the on-demand image encoder is about to start in the KV tails'
+            // memory ("VLENT <bytes>") / has ended ("VRECLAIMED"; an ERR while its memory is not free yet: try again)
+            if (cmd == "VLEND" || cmd == "VRECLAIM") {
+                std::string e;
+                size_t n = 0;
+                if (cmd == "VLEND" ? vision_lend(n, e) : vision_reclaim(e)) {
+                    if (cmd == "VLEND") std::printf("VLENT %zu\n", n);
+                    else std::printf("VRECLAIMED\n");
+                } else std::printf("ERR %s\n", e.c_str());
+                std::fflush(stdout);
+                continue;
             }
             // GENI: GEN with the request's pictures - "GENI <max_new> [key=value ...] <pictures file> <ids>", the file
             // the image encoder's rows (SVE1 records back to back), one row an image token of the ids in order
