@@ -1912,6 +1912,9 @@ class Vision:
         self.owed = False                 # the engine's memory is not back yet (a reclaim that kept failing)
         self.lock = threading.RLock()
         self.cache: dict[str, tuple[Path, int]] = {}
+        # the keys the request inside active() uses: never evicted under it (a conversation with more pictures than
+        # the cache holds evicted its own first picture while encoding a later one - FileNotFoundError at the join)
+        self.pinned: set[str] = set()
         if start:
             self._start()
 
@@ -1966,9 +1969,12 @@ class Vision:
         """The request's pictures are encoded inside: an on-demand encoder ends at the exit and the engine has its
         memory back before the request runs."""
         with self.lock:
+            self.pinned = set()
             try:
                 yield self
             finally:
+                self._trim()
+                self.pinned = set()
                 if self.lend is not None and self.proc is not None:
                     self._stop()
 
@@ -2019,7 +2025,7 @@ class Vision:
         key = hashlib.sha256(data).hexdigest()[:32]
         with self.lock:
             if key in self.cache:
-                return self.cache[key]
+                return self._remember(key, self.cache.pop(key))
             if self.proc is None:
                 self._start()
             img, out = self.dir / f"{key}.img", self.dir / f"{key}.sve"
@@ -2032,10 +2038,21 @@ class Vision:
                 raise ValueError("the image could not be read: " + (line[4:] if line.startswith("ERR") else
                                                                      "the vision encoder stopped"))
             self.cache[key] = (out, int(line.split()[1]))
-            if len(self.cache) > 64:                                   # oldest first
-                old = next(iter(self.cache))
-                self.cache.pop(old)[0].unlink(missing_ok=True)
-            return self.cache[key]
+            return self._remember(key, self.cache.pop(key))
+
+    CACHE_MAX = 256
+
+    def _remember(self, key: str, value: tuple):
+        """The entry put back as the newest (least recently used first out), pinned for the request at hand."""
+        self.cache[key] = value
+        self.pinned.add(key)
+        return value
+
+    def _trim(self):
+        """Past CACHE_MAX, the oldest entries the request at hand does not use go (at the end of active(): a request
+        with more pictures than the cache holds keeps them all, instead of re-reading its own first ones)."""
+        for old in [k for k in self.cache if k not in self.pinned][:max(0, len(self.cache) - self.CACHE_MAX)]:
+            self.cache.pop(old)[0].unlink(missing_ok=True)
 
     VIDEO_FPS = 4.0                                        # (llama.cpp's mtmd default: the frames a second it reads)
 
@@ -2074,7 +2091,7 @@ class Vision:
         key = hashlib.sha256(data).hexdigest()[:32]
         with self.lock:
             if key in self.cache:
-                return self.cache[key]
+                return self._remember(key, self.cache.pop(key))
             vid, out = self.dir / f"{key}.vid", self.dir / f"{key}.sve"
             vid.write_bytes(data)
             # a long video is many frames (every one an image's tokens): refused before it is decoded
@@ -2104,10 +2121,7 @@ class Vision:
                     counts.append(n)
                     f.seek(n * n_embd * 4, 1)
             self.cache[key] = (out, counts)
-            if len(self.cache) > 64:                                   # oldest first
-                old = next(iter(self.cache))
-                self.cache.pop(old)[0].unlink(missing_ok=True)
-            return self.cache[key]
+            return self._remember(key, self.cache.pop(key))
 
     def close(self):
         if self.proc is None:
@@ -3876,6 +3890,14 @@ class Service:
                             raise ValueError("image preparation was cancelled")
                         enc.append((kind, self.vision.encode(src) if kind == "image"
                                     else self.vision.encode_video(src)))
+                    combined = self.vision.dir / f"req-{uuid.uuid4().hex[:12]}.sve"
+                    try:
+                        with open(combined, "wb") as f:
+                            for _, (path, _) in enc:
+                                f.write(path.read_bytes())
+                    except BaseException:
+                        combined.unlink(missing_ok=True)
+                        raise
                 if cancel is not None and cancel.is_set():
                     raise ValueError("image preparation was cancelled")
             literal = self.tok.encode(image_pad, parse_special=False)
@@ -3913,11 +3935,7 @@ class Service:
                 if k != len(videos):
                     raise ValueError("the prompt and its videos do not match")
                 ids = out
-            combined = self.vision.dir / f"req-{uuid.uuid4().hex[:12]}.sve"
-            with open(combined, "wb") as f:
-                for _, (path, _) in enc:
-                    f.write(path.read_bytes())
-            self.embeddings.path = combined
+            self.embeddings.path = combined   # (joined above, under active(): its pictures pinned)
         if self.engine.max_context <= 0:   # (a reload / /models/load: the start has not reported its context yet)
             raise BadBody(503, "the model is starting; try again in a moment")
         room = self.context_room(len(ids))
