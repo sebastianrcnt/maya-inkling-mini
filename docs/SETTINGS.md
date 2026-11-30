@@ -3028,3 +3028,39 @@ untested and refused unless this is set when the setup or `--check` runs (in the
 | Variable | Default | What it does |
 |---|---|---|
 | `MAYA_HIP_ALLOW_ROCM6` | unset (ROCm 6 refused) | `1`: the setup goes on with a ROCm 6.x, with a warning (untested: the build or the engine may fail); the build then takes hipBLAS 2's `HIPBLAS_V2` API and leaves out `hipblasSetWorkspace`, which hipBLAS 2 does not have |
+
+## LoRA adapters (Inkling 2, `adapters`)
+
+`maya-ik2` runs LoRA adapters beside the frozen model: several loaded at once, any of them (or several, each with its
+own scale) selected per request. A request without adapters runs the model alone: its engine line, its path (the
+token graphs, speculation, the big prefill passes) and its answer are bit for bit those of a build without adapters.
+
+**Loading.** `POST /v1/adapters/load` with `{"name": "qa", "path": "/w/adapters/qa.f32"}`; `POST /v1/adapters/unload`
+with `{"name": "qa"}`; `GET /v1/adapters` lists them (name, path, rank, alpha, sites, bytes, the file's hash). The path
+is the engine's (inside the container). Two formats:
+
+- the training path's: `NAME.f32` (F32 values) with `NAME.f32.json` beside it - what `maya-ik2-train --train-out`
+  writes (docs/ik2-lora-backward.md). Sites q, k, v, o and ffn (a low-rank branch beside the MoE), every layer.
+- PEFT's `adapter_model.safetensors` (and its `adapter_config.json`: `r`, `lora_alpha`), F32 / F16 / BF16, the
+  attention's `q_proj` / `k_proj` / `v_proj` / `o_proj` (or GGUF names `attn_q` ... `attn_output`) under `layers.N`
+  or `blk.N`; the shapes must be the model's own ([r][2304] / [3072][r] for q, ...). Other modules are not read.
+
+The server keeps what it loaded and loads it again into an engine it restarted. Names: no `:`, `,`, `=` or spaces.
+
+**Selecting.** The request's `adapters` field, the same on every API (Chat Completions, Responses, Messages, `/api/chat`):
+`["qa"]`, `["qa:0.5", "style"]`, `[{"name": "qa", "scale": 0.5}]` or `"qa:0.5,style:1"`. Each adapter adds
+`scale * alpha / rank * B (A x)` at its sites; several add up (they are stacked into one low-rank product per site, the
+sum exactly). A scale of 0 leaves that adapter out; an unknown name is a 400. The engine line carries
+`adapters=qa:0.5,style:1.0` (sorted by name); without the field, nothing.
+
+**The prefix cache.** The adapter set is part of every cached position's key (the held state, its snapshots, the parked
+conversations and `IK2_SLOT_DIR`'s files): a prompt read under one set is never reused under another set or none, and
+the base model's cache is untouched by adapter requests. The key includes each file's hash, so an adapter loaded
+again from a changed file does not take its old prefixes.
+
+**Costs and limits.** A request with adapters decodes on the plain path (no CUDA token graphs, no DSpark / suffix
+speculation, prompts in `--chunk` passes instead of the big passes): slower than the base model, by about the
+graphs' and the drafter's gain. The adapters live in host RAM; the selected set goes to VRAM (rank 16 on every site of
+every layer: about 34 MB, rebuilt when a request selects another set). One GPU and `--parallel 1` only (INFO `lora=1`
+says the engine offers them); the stacked rank is at most 512 a site. Engine lines: `LORA_LOAD <name> <path>`,
+`LORA_UNLOAD <name>`, `LORA_LIST`, and `--lora NAME=PATH[:SCALE]` (repeatable) on the `--tokens` command line.

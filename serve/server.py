@@ -1710,7 +1710,15 @@ class StrataEngine:
         """`cvec=0|1`: the experimental-speed-projection control vector for this request, when the engine was
         started with one (--control-vector-scaled; an engine without one ignores the key).  Absent = on."""
         on = sampling.get("experimental_speed_projection")
-        return (f" cvec={int(on)}" if isinstance(on, bool) else "") + StrataEngine.ablate_key(sampling)
+        return (f" cvec={int(on)}" if isinstance(on, bool) else "") + StrataEngine.ablate_key(sampling) + \
+            StrataEngine.adapters_key(sampling)
+
+    @staticmethod
+    def adapters_key(sampling: dict) -> str:
+        """`adapters=name:scale,...`: the LoRA adapters this request runs with (the request's `adapters`, checked and
+        put in this form by Service.check_request).  No key: the model alone - the line, and the answer, as before."""
+        key = sampling.get("_adapters_key")
+        return f" adapters={key}" if isinstance(key, str) and key else ""
 
     @staticmethod
     def ablate_key(sampling: dict) -> str:
@@ -3196,6 +3204,97 @@ class Service:
                 "why": "" if loaded else
                 (getattr(self, "ablate_why", "") or "no refusal direction loaded for this model")}
 
+    # ---- LoRA adapters (docs/SETTINGS.md "LoRA adapters"): the engine's LORA_LOAD / LORA_UNLOAD / LORA_LIST, between
+    # requests (the FIFO held).  The server keeps what it loaded, and loads it again into an engine that was restarted.
+    def _adapter_engine(self):
+        eng = self.engine
+        if not hasattr(eng, "command") or (getattr(eng, "info", None) or {}).get("lora") != 1:
+            raise ValueError("adapters: this engine does not run LoRA adapters (maya-ik2 with INFO lora=1)")
+        if getattr(eng, "multi", False):
+            raise ValueError("adapters: not with several conversations at once (--parallel 1)")
+        return eng
+
+    def _adapters_synced(self, eng) -> None:
+        """(the FIFO held) an engine started again since the adapters were loaded: they go in again"""
+        reg = self.__dict__.setdefault("adapters", {})
+        proc = getattr(eng, "proc", None)
+        pid = getattr(proc, "pid", None)
+        if self.__dict__.get("_adapters_pid") == pid:
+            return
+        for name, a in list(reg.items()):
+            try:
+                eng.command(f"LORA_LOAD {name} {a['path']}", "LORA_OK")
+            except ValueError as e:
+                print(f"[maya] adapter {name} could not be loaded again ({e}): dropped", flush=True)
+                reg.pop(name, None)
+        self._adapters_pid = pid
+
+    def adapters_list(self) -> dict:
+        reg = self.__dict__.setdefault("adapters", {})
+        return {"object": "list", "data": [{"name": n, **a} for n, a in sorted(reg.items())]}
+
+    def adapter_load(self, req: dict) -> dict:
+        name, path = req.get("name"), req.get("path")
+        if not isinstance(name, str) or not name or any(ch in name for ch in ":,= \t\n"):
+            raise ValueError("name: a string without : , = or spaces")
+        if not isinstance(path, str) or not path or "\n" in path:
+            raise ValueError("path: the adapter's file (the training path's .f32 with its .json, or PEFT .safetensors)")
+        eng = self._adapter_engine()
+        with self.fifo:                                  # the request in flight finishes first
+            self._adapters_synced(eng)
+            got = eng.command(f"LORA_LOAD {name} {path}", "LORA_OK")
+            facts = dict(kv.split("=", 1) for kv in got.split()[2:] if "=" in kv)
+            entry = {"path": path, "rank": int(facts.get("rank", 0)), "alpha": float(facts.get("alpha", 0)),
+                     "sites": int(facts.get("sites", 0)), "bytes": int(facts.get("bytes", 0)),
+                     "hash": facts.get("hash")}
+            self.adapters[name] = entry
+        return {"name": name, **entry}
+
+    def adapter_unload(self, req: dict) -> dict:
+        name = req.get("name")
+        if not isinstance(name, str) or not name:
+            raise ValueError("name: the adapter's name")
+        eng = self._adapter_engine()
+        with self.fifo:
+            self._adapters_synced(eng)
+            eng.command(f"LORA_UNLOAD {name}", "LORA_OK")
+            self.adapters.pop(name, None)
+        return {"name": name, "unloaded": True}
+
+    def adapters_key_of(self, field) -> str:
+        """a request's `adapters` - ["name", ...], [{"name": .., "scale": ..}, ...] or "name:scale,..." - checked, as
+        the engine line's text (sorted by name)"""
+        items = field.split(",") if isinstance(field, str) else field
+        if not isinstance(items, list):
+            raise ValueError("adapters: a list of names (or of {\"name\", \"scale\"})")
+        reg = self.__dict__.setdefault("adapters", {})
+        out = {}
+        for it in items:
+            scale = 1.0
+            if isinstance(it, dict):
+                name, scale = it.get("name"), it.get("scale", 1.0)
+            elif isinstance(it, str):
+                name, _, sc = it.strip().partition(":")
+                if sc:
+                    try:
+                        scale = float(sc)
+                    except ValueError:
+                        raise ValueError(f"adapters: {it}: the scale is not a number") from None
+            else:
+                raise ValueError("adapters: a list of names (or of {\"name\", \"scale\"})")
+            if not isinstance(scale, (int, float)) or isinstance(scale, bool) or not math.isfinite(float(scale)):
+                raise ValueError(f"adapters: {name}: the scale is not a number")
+            if not isinstance(name, str) or name not in reg:
+                raise ValueError(f"adapters: no adapter named {name!r} is loaded (POST /v1/adapters/load)")
+            if name in out:
+                raise ValueError(f"adapters: {name} given twice")
+            out[name] = float(scale)
+        eng = self._adapter_engine()
+        if self.__dict__.get("_adapters_pid") != getattr(getattr(eng, "proc", None), "pid", None):
+            with self.fifo:
+                self._adapters_synced(eng)
+        return ",".join(f"{n}:{v!r}" for n, v in sorted(out.items()) if v != 0.0)
+
     def check_request(self, req: dict) -> None:
         """A request's sampling fields and logit_bias, checked (a ValueError is the 400) and kept in the form the engine
         line takes, before anything is sent.  A logit_bias needs an engine that applies it (INFO logit_bias=1): an
@@ -3206,6 +3305,10 @@ class Service:
             raise ValueError("logit_bias: this engine does not apply token biases - update Maya (./maya.sh --setup)")
         # ablate (Maya's refusal ablation, the same name on every API): true / false; true needs an engine that loaded a
         # direction (INFO ablate=1) - else the answer would come back unchanged, which a client could not tell
+        if req.get("adapters") not in (None, [], ""):
+            req["_adapters_key"] = self.adapters_key_of(req.get("adapters"))
+        else:
+            req.pop("_adapters_key", None)
         ablate = req.get("ablate")
         if ablate is not None and not isinstance(ablate, bool):
             raise ValueError("ablate: true or false")
@@ -7177,6 +7280,9 @@ def make_handler(svc: Service):
             elif path == "/v1/status":
                 if self._authorized():
                     self._json(200, svc.v1_status())
+            elif path == "/v1/adapters":                 # the LoRA adapters loaded (docs/SETTINGS.md)
+                if self._authorized():
+                    self._json(200, svc.adapters_list())
             elif path == "/v1/strata/stream":
                 if self._authorized():
                     self._job_get()
@@ -7291,6 +7397,10 @@ def make_handler(svc: Service):
                     raise ValueError("the request body must be a JSON object")
                 if path == "/api/tokens":                    # the context meter: a prompt's size, nothing run
                     self._json(200, svc.count_tokens(req))
+                    return
+                if path in ("/v1/adapters/load", "/v1/adapters/unload"):   # LoRA adapters (docs/SETTINGS.md)
+                    self._json(200, svc.adapter_load(req) if path.endswith("load") and not path.endswith("unload")
+                               else svc.adapter_unload(req))
                     return
                 if path == "/tokenize":                      # llama.cpp's and vLLM's: a text's or a prompt's ids
                     self._json(200, svc.tokenize(req))
