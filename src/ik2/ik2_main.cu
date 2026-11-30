@@ -77,6 +77,7 @@ static inline cudaError_t memAdviseCompat(const void* devPtr, size_t count, cuda
 #endif
 
 #include <algorithm>
+#include <array>
 #include <atomic>
 #include <cctype>
 #include <filesystem>
@@ -1670,6 +1671,8 @@ void loop_gates_chunk(Work& W, const k::LoopGate* gt, int n, int T, int C, int R
 // h_in ([T][C]) is unmodified and acts as the residual input; when l % c.block == 0, it is saved to blk(nb).
 // msg: a looped core's later pass - the layer's messages [4][T][C] (q's, k's, v's, the MoE's), which gate its q, k and
 // v inputs before their norms (so a sliding layer too projects each from its own input).
+#include "ik2_lora.inc"
+
 void run_layer_attn(const Model& M, Layer& Ly, int l, int T, int pos0, const float* h_in, const int* pos_p, int nb,
                     size_t blk_off, float* r_out, Work& W, const float* msg = nullptr) {
     const Config& c = M.c;
@@ -1766,6 +1769,11 @@ void run_layer_attn(const Model& M, Layer& Ly, int l, int T, int pos0, const flo
             matmul(Ly.wgate, in_q, W.x16, T, gate_p, HD);
             gemm16(Ly.sink16, c.H, C, W.x16, T, sink_p, c.H);
         }
+        if (g_lora_on) {   // (LoRA adapters: ik2_lora.inc)
+            lora_site(c, l, 0, W.x16, T, q_p, HD);
+            lora_site(c, l, 1, xk16, T, k_p, KD);
+            lora_site(c, l, 2, xv16, T, v_p, KD);
+        }
         conv_rec(Ly, 0, k_p, Ly.h_k, T, KD);
         conv_rec(Ly, 1, v_p, Ly.h_v, T, KD);
         k::conv4(k_p, Ly.h_k, Ly.sc_k, nullptr, 0, T, KD, W.kconv, g_s);
@@ -1792,6 +1800,7 @@ void run_layer_attn(const Model& M, Layer& Ly, int l, int T, int pos0, const flo
             matmul(Ly.wgate, in_q, W.x16, T, gate_p, HD);
             gemm16(Ly.sink16, c.H, C, W.x16, T, sink_p, c.H);
         }
+        if (g_lora_on) lora_site(c, l, 0, W.x16, T, q_p, HD);
         if (!g_dense_q8) {
             const int off_k = T == 1 ? Ly.wqrg.N : 0;
             const int off_v = T == 1 ? Ly.wqrg.N + Ly.wk_dyn.N : 0;
@@ -1802,6 +1811,7 @@ void run_layer_attn(const Model& M, Layer& Ly, int l, int T, int pos0, const flo
             } else {
                 unpack_segments(W.qkv + off_k, T, {{W.kk, KD}, {W.dyn, c.KV * 4}}, g_s);
             }
+            if (g_lora_on) lora_site(c, l, 1, xk16, T, k_p, KD);
             conv_rec(Ly, 0, k_p, Ly.h_k, T, KD);
             k::conv4(k_p, Ly.h_k, Ly.sc_k, kd_p, c.KV, T, KD, W.kconv, g_s);
 
@@ -1812,16 +1822,19 @@ void run_layer_attn(const Model& M, Layer& Ly, int l, int T, int pos0, const flo
             } else {
                 unpack_segments(W.qkv + off_v, T, {{W.vv, KD}, {W.dyn, c.KV * 4}}, g_s);
             }
+            if (g_lora_on) lora_site(c, l, 2, xv16, T, v_p, KD);
             conv_rec(Ly, 1, v_p, Ly.h_v, T, KD);
             k::conv4(v_p, Ly.h_v, Ly.sc_v, vd_p, c.KV, T, KD, W.vconv, g_s);
         } else {
             matmul(Ly.wk, in_k, xk16, T, k_p, KD);
             gemm16(Ly.sc_k_dyn16, c.KV * 4, C, xk16, T, kd_p, c.KV * 4);
+            if (g_lora_on) lora_site(c, l, 1, xk16, T, k_p, KD);
             conv_rec(Ly, 0, k_p, Ly.h_k, T, KD);
             k::conv4(k_p, Ly.h_k, Ly.sc_k, kd_p, c.KV, T, KD, W.kconv, g_s);
 
             matmul(Ly.wv, in_v, xv16, T, v_p, KD);
             gemm16(Ly.sc_v_dyn16, c.KV * 4, C, xv16, T, vd_p, c.KV * 4);
+            if (g_lora_on) lora_site(c, l, 2, xv16, T, v_p, KD);
             conv_rec(Ly, 1, v_p, Ly.h_v, T, KD);
             k::conv4(v_p, Ly.h_v, Ly.sc_v, vd_p, c.KV, T, KD, W.vconv, g_s);
         }
@@ -1991,6 +2004,7 @@ void run_layer_attn(const Model& M, Layer& Ly, int l, int T, int pos0, const flo
     }
     k::gate_mul_f16(W.o, gate_p, (size_t) T * HD, W.x16, g_dense_q8 && T == 1, g_s);
     matmul(Ly.wo, W.o, W.x16, T, W.tmp, C);
+    if (g_lora_on) lora_site(c, l, 3, W.x16, T, W.tmp, C);
     conv_rec(Ly, 2, W.tmp, Ly.h_attn, T, C);
     if (l % c.block == 0) {
         CU(cudaMemcpyAsync(blk(nb), h_in, TC * 4, cudaMemcpyDeviceToDevice, g_s));
@@ -2326,6 +2340,7 @@ void run_prefill_moe(const Model& M, Layer& Ly, int l, int T, const uint16_t* xq
     }
     g_pf.lap(g_pf.experts);
     t_exp += now() - te0;
+    if (g_lora_on) lora_ffn_up(M.c, l, W.tmp, T);
     conv_rec(Ly, 3, W.tmp, Ly.h_mlp, T, C);
     k::conv4_res(W.tmp, Ly.h_mlp, Ly.sc_mlp, nullptr, 0, T, C, r_in, h_out, g_s);
 }
@@ -3838,7 +3853,8 @@ void forward(Model& M, const int* tok, int T, int pos0, bool all_logits, OutMode
     k::enable_grouped_tensor_products(allow_short_batch_products());
     const Config& c = M.c;
     const int C = c.C;
-    if (g_fast && T == 1 && dump.empty() && !g_prof && !g_rec && !g_trace && g_pop.empty() && g_img.at(pos0) < 0) {
+    if (g_fast && T == 1 && dump.empty() && !g_prof && !g_rec && !g_trace && g_pop.empty() && g_img.at(pos0) < 0 &&
+        !g_lora_on) {
         fast_token(M, tok[0], pos0, out_mode, logits_out, argmax_out, slot);
         return;
     }
@@ -3945,6 +3961,7 @@ void forward(Model& M, const int* tok, int T, int pos0, bool all_logits, OutMode
                 k::attn_res_rms_f16(st, nb + 1, Ly.ffn_res_score, 1, T, C, 1e-6f, c.eps, outs, g_s);
             }
         }
+        if (g_lora_on) lora_ffn_down(c, l, W.x16, T);
         g_pf.lap(g_pf.attn);
         gemm16(Ly.router16, c.E, C, W.x16, T, W.rlog, c.E);
         const int S = T * c.K;
@@ -4074,6 +4091,7 @@ void forward(Model& M, const int* tok, int T, int pos0, bool all_logits, OutMode
                                    c.K, Cd, W.tmp + Cd, false, g_s);
             }
             t_exp += now() - te0;
+            if (g_lora_on) lora_ffn_up(c, l, W.tmp, T);
             conv_rec(Ly, 3, W.tmp, Ly.h_mlp, T, C);
             k::conv4_res(W.tmp, Ly.h_mlp, Ly.sc_mlp, nullptr, 0, T, C, W.r, W.h, g_s);
             dump_f("blk." + std::to_string(vis) + ".out", W.h, TC);
@@ -4164,6 +4182,7 @@ void forward(Model& M, const int* tok, int T, int pos0, bool all_logits, OutMode
                                    false, g_s);
             }
             t_exp += now() - te0;
+            if (g_lora_on) lora_ffn_up(c, l, W.tmp, T);
             conv_rec(Ly, 3, W.tmp, Ly.h_mlp, T, C);
             k::conv4_res(W.tmp, Ly.h_mlp, Ly.sc_mlp, nullptr, 0, T, C, W.r, W.h, g_s);
             dump_f("blk." + std::to_string(vis) + ".out", W.h, TC);
@@ -4217,6 +4236,7 @@ void forward(Model& M, const int* tok, int T, int pos0, bool all_logits, OutMode
                                false, g_s);
             g_pf.lap(g_pf.experts);
             t_exp += now() - te0;
+            if (g_lora_on) lora_ffn_up(c, l, W.tmp, T);
             conv_rec(Ly, 3, W.tmp, Ly.h_mlp, T, C);
             k::conv4_res(W.tmp, Ly.h_mlp, Ly.sc_mlp, nullptr, 0, T, C, W.r, W.h, g_s);
             g_pf.lap(g_pf.rest);
@@ -4437,6 +4457,7 @@ void forward(Model& M, const int* tok, int T, int pos0, bool all_logits, OutMode
             k::moe_combine_f32(W.y32, pid, pwt, T, c.K, C, W.tmp, false, g_s);
             g_pf.lap(g_pf.experts);
             t_exp += now() - te0;
+            if (g_lora_on) lora_ffn_up(c, l, W.tmp, T);
             conv_rec(Ly, 3, W.tmp, Ly.h_mlp, T, C);
             k::conv4_res(W.tmp, Ly.h_mlp, Ly.sc_mlp, nullptr, 0, T, C, W.r, W.h, g_s);
             g_pf.lap(g_pf.rest);
@@ -4939,6 +4960,7 @@ int main(int argc, char** argv) {
     bool serve = false, serve_maya = true;   // (--serve: Maya's engine protocol; --serve-ik2: the @-line one)
     std::vector<int> eos_ids;                 // --eos a,b: the tokens a request ends at (Maya's protocol)
     double cache_gb = 60;
+    std::vector<std::string> lora_cli;   // --lora: the adapters the --tokens run takes
     int image_token = 200054;   // --image-token: Inkling 2's <|unused_200054|>, the template's placeholder of a picture
 #ifdef IK2_TRAIN
     TrainCli tcli;   // --train-*: LoRA SFT steps over --tokens (src/ik2/train/ik2_train_bridge.inc)
@@ -4981,6 +5003,7 @@ int main(int argc, char** argv) {
             }
         }
         else if (a == "--image-token") image_token = std::atoi(next().c_str());
+        else if (a == "--lora") lora_cli.push_back(next());   // NAME=PATH[:SCALE], again for several (ik2_lora.inc)
         else if (a == "--dump") dump = next();
 #ifdef IK2_TRAIN
         else if (a == "--train-steps") tcli.steps = std::atoi(next().c_str());
@@ -7464,8 +7487,9 @@ int main(int argc, char** argv) {
 #ifdef IK2_VMM
                 vl = g_lend_tail * g_lend_bufs.size();
 #endif
-                std::printf("INFO engine=ik2 engine_kind=ik2 model=Inkling-2 kv=%s ctx=%d gpus=%d resident=%d dspark=%d vision_lend=%zu\n",
-                            g_kv_fp8 ? "fp8" : "f16", ctx, n_gpu, g_fast ? 1 : 0, spec_on ? 1 : 0, vl);
+                std::printf("INFO engine=ik2 engine_kind=ik2 model=Inkling-2 kv=%s ctx=%d gpus=%d resident=%d dspark=%d vision_lend=%zu lora=%d\n",
+                            g_kv_fp8 ? "fp8" : "f16", ctx, n_gpu, g_fast ? 1 : 0, spec_on ? 1 : 0, vl,
+                            n_gpu == 1 && g_parallel == 1 ? 1 : 0);
             }
             std::printf("READY %d stop\n", ctx);
         } else {
@@ -7513,7 +7537,7 @@ int main(int argc, char** argv) {
         sctl_greedy.adapt = sctl_sample.adapt = spec_adapt;
         while (next_line(line)) {
             std::istringstream in(line);
-            std::string cmd, stops_s, ids_s, emb_path;
+            std::string cmd, stops_s, ids_s, emb_path, adapters_s;
             int max_new = 0, top_k = 0;
             double temp = 0, top_p = 1;
             long long seed = -1;
@@ -7549,6 +7573,7 @@ int main(int argc, char** argv) {
             }
             // GENI: GEN with the request's pictures - "GENI <max_new> [key=value ...] <pictures file> <ids>", the file
             // the image encoder's rows (SVE1 records back to back), one row an image token of the ids in order
+            if (lora_command(c, cmd, in)) continue;   // LORA_LOAD / LORA_UNLOAD / LORA_LIST (ik2_lora.inc)
             const bool geni = cmd == "GENI";
             if (cmd != "GEN" && !geni) {   // (Maya's PAUSE / WRAP and the like: not offered in READY, so not sent)
                 if (!serve_maya) {
@@ -7575,6 +7600,7 @@ int main(int argc, char** argv) {
                     else if (k == "top_p") top_p = std::atof(v.c_str());
                     else if (k == "top_k") top_k = std::atoi(v.c_str());
                     else if (k == "seed") seed = std::atoll(v.c_str());
+                    else if (k == "adapters") adapters_s = v;   // name[:scale],... (docs/SETTINGS.md)
                 }
                 stops = eos_ids;
             } else {
@@ -7603,6 +7629,21 @@ int main(int argc, char** argv) {
                     std::fflush(stdout);
                     continue;
                 }
+            }
+            {   // the LoRA adapters it selects: on the device, and their key in every position's signature - a prefix
+                // computed under another set (or none) is then never taken for this one's (hist, snapshots, parks)
+                LoraSel lsel;
+                std::string le = lora_select(adapters_s, lsel);
+                if (le.empty()) le = lora_activate(c, lsel);
+                if (!le.empty()) {
+                    g_img.clear();
+                    if (serve_maya) std::printf("ERR %s\nDONE 0 %zu 0 0 cancel 0 0 0\n", le.c_str(), ids.size());
+                    else std::printf("@END error adapters %zu 0 0 0\n", ids.size());
+                    std::fflush(stdout);
+                    continue;
+                }
+                if (lsel.sig)
+                    for (auto& x : sig) x = x ? ((x ^ lsel.sig) * 1099511628211ull) | 1 : lsel.sig;
             }
             busy = true;
             if (seed >= 0) rng.seed((uint64_t) seed);
@@ -7698,7 +7739,7 @@ int main(int argc, char** argv) {
             if (L < ids.size()) {
                 const int T_sup = g_dev[0].W.T_sup;
                 const int sub_chunk = std::min(g_dev[0].W.Tm, 512);
-                if (T_sup > 0 && (n_gpu == 1 || dual()) && (int) (ids.size() - L) > 64) {
+                if (T_sup > 0 && !g_lora_on && (n_gpu == 1 || dual()) && (int) (ids.size() - L) > 64) {
                     BigScratch bs;
                     const int T_pass = big_begin(M, g_dev[0].W, dev_cache(0), (int) (ids.size() - L), (int) ids.size(), bs);
                     for (size_t p0 = L; p0 < ids.size(); p0 += T_pass) {
@@ -7832,7 +7873,7 @@ int main(int argc, char** argv) {
                     break;
                 }
                 if (i + 1 == max_new) break;
-                if (suffix_window && i >= suffix_at) {
+                if (suffix_window && !g_lora_on && i >= suffix_at) {
                     std::vector<int> next;
                     const int n =
                         verify_suffix(M, hist, tok, max_new - i - 1, stops, next, t_exp, suffix_stats, suffix_sample);
@@ -7860,7 +7901,7 @@ int main(int argc, char** argv) {
                         continue;
                     }
                 }
-                const int B = spec_on ? sctl.choose(std::min(max_new - i - 1, ctx - (int) hist.size())) : 1;
+                const int B = spec_on && !g_lora_on ? sctl.choose(std::min(max_new - i - 1, ctx - (int) hist.size())) : 1;
                 if (B >= 2) {
                     SampleCfg sc;
                     sc.temp = temp, sc.top_p = top_p, sc.top_k = top_k, sc.rng = &rng;
@@ -7931,6 +7972,26 @@ int main(int argc, char** argv) {
         return 0;
     }
     if ((int) prompt.size() + gen > ctx) die("prompt + gen past --ctx");
+    if (!lora_cli.empty()) {   // (--lora NAME=PATH[:SCALE]: loaded, and the run takes them all)
+        std::string spec;
+        for (const auto& a : lora_cli) {
+            const size_t eq = a.find('=');
+            if (eq == std::string::npos) die("--lora NAME=PATH[:SCALE]");
+            std::string path = a.substr(eq + 1), sc = "1";
+            const size_t col = path.rfind(':');
+            if (col != std::string::npos && path.find_first_not_of("0123456789.eE+-", col + 1) == std::string::npos)
+                sc = path.substr(col + 1), path.resize(col);
+            const std::string e = lora_load(c, a.substr(0, eq), path);
+            if (!e.empty()) die("--lora " + a + ": " + e);
+            spec += (spec.empty() ? "" : ",") + a.substr(0, eq) + ":" + sc;
+        }
+        LoraSel sel;
+        std::string e = lora_select(spec, sel);
+        if (e.empty()) e = lora_activate(c, sel);
+        if (!e.empty()) die("--lora: " + e);
+        if (drafter) die("--lora: without --draft (a request with adapters decodes token by token)");
+        std::printf("lora: %s (the plain path: no token graphs, speculation or big prefill passes)\n", sel.key.c_str());
+    }
     // the prompt
     std::vector<float> logits;
     double t_exp = 0;
@@ -7939,7 +8000,7 @@ int main(int argc, char** argv) {
     int first_best = -1;
     const int T_sup = g_dev[0].W.T_sup;
     const int sub_chunk = std::min(g_dev[0].W.Tm, 512);
-    if (T_sup > 0 && (n_gpu == 1 || dual()) && !drafter && !all && (int) prompt.size() > 64) {
+    if (T_sup > 0 && !g_lora_on && (n_gpu == 1 || dual()) && !drafter && !all && (int) prompt.size() > 64) {
         BigScratch bs;
         const int T_pass = big_begin(M, g_dev[0].W, dev_cache(0), (int) prompt.size(), (int) prompt.size(), bs);
         if (T_pass != T_sup) std::printf("prefill passes of %d tokens (scratch lent by the expert cache)\n", T_pass);
@@ -8022,7 +8083,7 @@ int main(int argc, char** argv) {
     // IK2_LOGITS_OUT=FILE: every generated token's logits [n_vocab] F32 appended there (with IK2_FORCE: two builds'
     // logits over the same tokens, to compare)
     FILE* lo = getenv("IK2_LOGITS_OUT") ? std::fopen(getenv("IK2_LOGITS_OUT"), "wb") : nullptr;
-    const bool use_suffix = suffix_window && !lo && force.empty() && !drafter;
+    const bool use_suffix = suffix_window && !lo && force.empty() && !drafter && !g_lora_on;
     std::vector<int> suffix_hist;
     if (use_suffix) suffix_hist = prompt;
     int suffix_at = 0;

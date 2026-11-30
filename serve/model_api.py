@@ -121,6 +121,9 @@ def _options(req: dict, out: dict):
     ablate = req.get("ablate", opts.get("ablate"))   # (Maya's refusal-ablation switch: top level, or in options)
     if ablate is not None:
         out["ablate"] = ablate                     # (checked with the rest: Service.check_request)
+    adapters = req.get("adapters", opts.get("adapters"))   # (LoRA adapters, docs/SETTINGS.md: top level or in options)
+    if adapters is not None:
+        out["adapters"] = adapters
     if req.get("think") is False:                  # (the OpenAI path reads chat_template_kwargs, not Anthropic's "thinking")
         out["chat_template_kwargs"] = {"enable_thinking": False}
     fmt = req.get("format")
