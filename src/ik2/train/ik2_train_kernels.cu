@@ -1075,9 +1075,39 @@ struct ChunkRows {
     const int* seg;   // (packed sequences: [T] the first token of each token's own sequence, else null)
 };
 // DR: d_rel known at compile time (0: cr.d_rel) - the same sums, unrolled, the dlogits sums in registers
+// the logit of row i's column c (masked: -inf): q k scale + r . proj[dist]
 template <int DR>
-__global__ void attn_probs_kernel(ChunkRows cr, float* L, const float* r, const float* sink, const float* proj,
-                                  float* psink) {
+__device__ __forceinline__ float attn_logit(const ChunkRows& cr, int t, int c, float raw, const float* rr,
+                                            const float* proj, int nrel) {
+    const int dist = t - (cr.k0 + c);
+    float l = -INFINITY;
+    if (dist >= 0 && dist < cr.window && (!cr.seg || cr.k0 + c >= cr.seg[t])) {
+        l = raw * cr.qk_scale;
+        if (dist < cr.extent) {
+            const float* pr = proj + (size_t) dist * nrel;
+            float b = 0.0f;
+            if constexpr (DR % 4 == 0 && DR > 0) {
+#pragma unroll
+                for (int d = 0; d < DR; d += 4) {
+                    const float4 p4 = __ldg((const float4*) (pr + d));
+                    b = fmaf(rr[d], p4.x, b), b = fmaf(rr[d + 1], p4.y, b);
+                    b = fmaf(rr[d + 2], p4.z, b), b = fmaf(rr[d + 3], p4.w, b);
+                }
+            } else {
+#pragma unroll
+                for (int d = 0; d < (DR ? DR : 32); ++d)
+                    if (DR || d < nrel) b = fmaf(rr[d], pr[d], b);
+            }
+            l += b;
+        }
+    }
+    return l;
+}
+// DR: d_rel known at compile time (0: cr.d_rel); NPT > 0: the row (nk <= 256 NPT) held in registers, one read and one
+// write of it - the same values per thread (column c = thread + 256 j) and the same sums as the global-memory loop
+template <int DR, int NPT = 0>
+__global__ __launch_bounds__(256) void attn_probs_kernel(ChunkRows cr, float* L, const float* r, const float* sink,
+                                                         const float* proj, float* psink) {
     const int nrel = DR ? DR : cr.d_rel;
     const int i = blockIdx.x, j = i / cr.Tq, t = cr.t0 + i % cr.Tq, h = cr.g * cr.GQA + j;
     __shared__ float rr[32];
@@ -1085,24 +1115,44 @@ __global__ void attn_probs_kernel(ChunkRows cr, float* L, const float* r, const 
     __syncthreads();
     float* row = L + (size_t) i * cr.nk;
     float mx = -INFINITY;
-    for (int c = threadIdx.x; c < cr.nk; c += blockDim.x) {
-        const int dist = t - (cr.k0 + c);
-        float l = -INFINITY;
-        if (dist >= 0 && dist < cr.window && (!cr.seg || cr.k0 + c >= cr.seg[t])) {
-            l = row[c] * cr.qk_scale;
-            if (dist < cr.extent) {
-                const float* pr = proj + (size_t) dist * nrel;
-                float b = 0.0f;
+    const float sk = sink[(size_t) t * cr.H + h];
+    if constexpr (NPT > 0) {
+        float v[NPT];
 #pragma unroll
-                for (int d = 0; d < (DR ? DR : 32); ++d)
-                    if (DR || d < nrel) b = fmaf(rr[d], pr[d], b);
-                l += b;
+        for (int q = 0; q < NPT; ++q) {
+            const int c = threadIdx.x + 256 * q;
+            v[q] = -INFINITY;
+            if (c < cr.nk) {
+                v[q] = attn_logit<DR>(cr, t, c, row[c], rr, proj, nrel);
+                mx = fmaxf(mx, v[q]);
             }
         }
+        mx = fmaxf(block_max(mx), sk);
+        float sum = 0.0f;
+#pragma unroll
+        for (int q = 0; q < NPT; ++q) {
+            const int c = threadIdx.x + 256 * q;
+            if (c < cr.nk) {
+                v[q] = v[q] == -INFINITY ? 0.0f : expf(v[q] - mx);
+                sum += v[q];
+            }
+        }
+        const float es = expf(sk - mx);
+        sum = block_sum(sum) + es;
+        const float inv = 1.0f / sum;
+#pragma unroll
+        for (int q = 0; q < NPT; ++q) {
+            const int c = threadIdx.x + 256 * q;
+            if (c < cr.nk) row[c] = v[q] * inv;
+        }
+        if (threadIdx.x == 0 && psink) psink[i] = es * inv;
+        return;
+    }
+    for (int c = threadIdx.x; c < cr.nk; c += blockDim.x) {
+        const float l = attn_logit<DR>(cr, t, c, row[c], rr, proj, nrel);
         row[c] = l;
         mx = fmaxf(mx, l);
     }
-    const float sk = sink[(size_t) t * cr.H + h];
     mx = fmaxf(block_max(mx), sk);
     float sum = 0.0f;
     for (int c = threadIdx.x; c < cr.nk; c += blockDim.x) {
@@ -1550,7 +1600,19 @@ void loop_gate_bwd(const float* x, const float* m, const float* D, const float* 
         else if (cr.d_rel == 16) K<16><<<n, 256, 0, st>>>(__VA_ARGS__);              \
         else K<0><<<n, 256, 0, st>>>(__VA_ARGS__);                                   \
     } while (0)
-#define ATTN_PROBS(n, st, ...) ATTN_DR(attn_probs_kernel, n, st, __VA_ARGS__)
+#define ATTN_PROBS_NPT(D, n, st, ...)                                                                   \
+    do {                                                                                                 \
+        if (cr.nk <= 1024) attn_probs_kernel<D, 4><<<n, 256, 0, st>>>(__VA_ARGS__);                   \
+        else if (cr.nk <= 2048) attn_probs_kernel<D, 8><<<n, 256, 0, st>>>(__VA_ARGS__);              \
+        else if (cr.nk <= 4096) attn_probs_kernel<D, 16><<<n, 256, 0, st>>>(__VA_ARGS__);             \
+        else attn_probs_kernel<D, 0><<<n, 256, 0, st>>>(__VA_ARGS__);                                  \
+    } while (0)
+#define ATTN_PROBS(n, st, ...)                                                                          \
+    do {                                                                                                 \
+        if (cr.d_rel == 32) ATTN_PROBS_NPT(32, n, st, __VA_ARGS__);                                      \
+        else if (cr.d_rel == 16) ATTN_PROBS_NPT(16, n, st, __VA_ARGS__);                                 \
+        else ATTN_PROBS_NPT(0, n, st, __VA_ARGS__);                                                      \
+    } while (0)
 #define ATTN_DLOGITS(n, st, ...) ATTN_DR(attn_dlogits_kernel, n, st, __VA_ARGS__)
 size_t attn_scratch(const AttnShape& a, int q_chunk) {
     const int GQA = a.H / a.KV, Tq = std::min(q_chunk, a.T);
