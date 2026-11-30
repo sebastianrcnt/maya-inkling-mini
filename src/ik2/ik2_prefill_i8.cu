@@ -13,6 +13,7 @@
 //  - a group's int32 sum to F32 (exact: |sum| < 2^22) times the two scales, summed in F32.
 #include "ik2_kernels.cuh"
 
+#ifndef MAYA_USE_HIP
 #include <cuda_fp16.h>
 #include <cstdio>
 #include <cstdlib>
@@ -456,3 +457,14 @@ void experts_i8_down(const uint8_t* const* eptr, const int* tiles, int n_tiles, 
 }
 
 }  // namespace ik2::k
+#else   // (AMD: not this path - its own matrix-core kernels, ik2_rdna.inc)
+namespace ik2::k {
+bool experts_i8_available(int, int, int, int, int) { return false; }
+int experts_i8_group(int) { return 64; }
+void quant_rows_i8(const uint16_t*, int, int, int, int8_t*, float*, cudaStream_t) {}
+void experts_i8_gu(const uint8_t* const*, const int*, int, int, size_t, const int8_t*, const float*, const int*, int,
+                   int, const float*, const float*, float, float, int8_t*, float*, cudaStream_t) {}
+void experts_i8_down(const uint8_t* const*, const int*, int, int, size_t, const int8_t*, const float*, int, int,
+                     float*, cudaStream_t) {}
+}  // namespace ik2::k
+#endif

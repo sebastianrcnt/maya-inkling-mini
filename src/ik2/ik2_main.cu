@@ -2423,6 +2423,43 @@ RdnaMoe& rdna_moe(int S, int E, int C, int F) {
 }
 #endif
 
+#ifndef MAYA_USE_HIP
+// IK2_PREFILL_I8=1: the tiles (int4 {expert, first row, rows <= 128, 0}) and the experts' pointers of k::experts_i8_*,
+// their host copies by layer parity (as Work's gidx_h); grown to the largest chunk.  The rows' int8 inputs, hidden and
+// outputs live in the attention's scratch (lg) and gu32, free until the next visit.
+struct I8Moe {
+    size_t rows = 0;
+    int E = 0, nt_cap = 0;
+    int* tiles = nullptr;
+    const uint8_t** eptr = nullptr;
+    int* tiles_h[2] = {};
+    const uint8_t** eptr_h[2] = {};
+};
+I8Moe& i8_moe(int S, int E) {
+    static I8Moe R;
+    if ((size_t) S > R.rows || E > R.E) {
+        CU(cudaDeviceSynchronize());   // (only when a larger chunk comes: the old buffers may still be read)
+        if (R.rows) {
+            CU(cudaFree(R.tiles));
+            CU(cudaFree((void*) R.eptr));
+            for (int i = 0; i < 2; ++i) {
+                CU(cudaFreeHost(R.tiles_h[i]));
+                CU(cudaFreeHost((void*) R.eptr_h[i]));
+            }
+        }
+        R.rows = std::max<size_t>(R.rows, (size_t) S), R.E = std::max(R.E, E);
+        R.nt_cap = (int) (R.rows / 128) + R.E + 1;
+        R.tiles = dalloc<int>((size_t) R.nt_cap * 4);
+        CU(cudaMalloc((void**) &R.eptr, (size_t) R.E * sizeof(void*)));
+        for (int i = 0; i < 2; ++i) {
+            CU(cudaHostAlloc((void**) &R.tiles_h[i], (size_t) R.nt_cap * 16, cudaHostAllocDefault));
+            CU(cudaHostAlloc((void**) &R.eptr_h[i], (size_t) R.E * sizeof(void*), cudaHostAllocDefault));
+        }
+    }
+    return R;
+}
+#endif
+
 // (two GPUs, IK2_PF_GPU1=1: a prompt's experts that GPU 0 lacks run on GPU 1 from its VRAM instead of streaming through
 //  host memory - defined with the two-GPU code below)
 bool pf1_pick(int l, const Config& c, const std::vector<int>& cnt, const ExpertCache& EC, int T, std::vector<char>& skip);
@@ -2574,6 +2611,50 @@ void run_prefill_moe(const Model& M, Layer& Ly, int l, int vis, int T, const uin
             k::moe_rows_combine(rows32, X.inv, X.wtr, T, c.K, C, X.tmp, g_s);
             X.pf_layers[l % Work::kPfRing] = -1;
             return;
+        }
+        // IK2_PREFILL_I8=1 (one GPU, every pick's expert in VRAM, a chunk of IK2_PREFILL_I8_MIN = 64 tokens or more,
+        // NVFP4 or Q8_0 experts, sm_80+): the chunk's x as int8 once; then all the layer's experts' gate / up (SwiGLU
+        // and h's int8 fused in) in one launch and their downs in another, from the blocks on the INT8 tensor cores;
+        // then each token's picks summed in expert order (moe_rows_combine).  Not the FP16 path's bits.
+        static const bool pf_i8 = getenv("IK2_PREFILL_I8") && std::atoi(getenv("IK2_PREFILL_I8"));
+        static const int pf_i8_min = getenv("IK2_PREFILL_I8_MIN") ? std::max(1, std::atoi(getenv("IK2_PREFILL_I8_MIN"))) : 64;
+        if (pf_i8 && d < 0 && !g_off && n_miss == 0 && T >= pf_i8_min && c.K <= 16 &&
+            k::experts_i8_available(Ly.ty[0], Ly.ty[1], Ly.ty[2], C, F)) {
+            const int kg = k::experts_i8_group(Ly.ty[0]);
+            auto al = [](size_t v) { return (v + 255) & ~(size_t) 255; };
+            const size_t xq_b = al((size_t) T * C), xs_b = al((size_t) T * (C / kg) * 4), hq_b = al((size_t) S * F),
+                         hs_b = al((size_t) S * (F / kg) * 4);
+            if (xq_b + xs_b + hq_b + hs_b <= X.lg_cap * 4 && (size_t) S * C * 4 <= X.gu32_bytes) {
+                if (X.pf_layers[l % Work::kPfRing] == l) {   // (the prefetches these experts are in, waited for)
+                    int b = -1;
+                    for (int e = 0; e < c.E; ++e)
+                        if (W.cnt[e]) b = std::max(b, X.pf_bs[l % Work::kPfRing][e]);
+                    if (b >= 0) CU(cudaStreamWaitEvent(g_s, X.pf_evs[l % Work::kPfRing][b], 0));
+                }
+                I8Moe& R = i8_moe(S, c.E);
+                int* th = R.tiles_h[ps];
+                int nt = 0;
+                for (int e = 0; e < c.E; ++e) {
+                    R.eptr_h[ps][e] = W.cnt[e] ? X.slot_ptrs[e] : nullptr;
+                    for (int m0 = 0; m0 < W.cnt[e]; m0 += 128, ++nt)
+                        th[4 * nt] = e, th[4 * nt + 1] = W.start[e] + m0, th[4 * nt + 2] = std::min(128, W.cnt[e] - m0),
+                        th[4 * nt + 3] = 0;
+                }
+                CU(cudaMemcpyAsync(R.tiles, th, (size_t) nt * 16, cudaMemcpyHostToDevice, g_s));
+                CU(cudaMemcpyAsync(R.eptr, R.eptr_h[ps], (size_t) c.E * sizeof(void*), cudaMemcpyHostToDevice, g_s));
+                uint8_t* sb = (uint8_t*) X.lg;
+                int8_t* xq = (int8_t*) sb;
+                float* xs = (float*) (sb + xq_b);
+                int8_t* hq = (int8_t*) (sb + xq_b + xs_b);
+                float* hs = (float*) (sb + xq_b + xs_b + hq_b);
+                k::quant_rows_i8(xin, T, C, kg, xq, xs, g_s);
+                k::experts_i8_gu(R.eptr, R.tiles, nt, Ly.ty[0], Ly.eb[0], xq, xs, X.gidx, C, F, X.sg, X.su, c.gate_cap,
+                                 c.up_cap, hq, hs, g_s);
+                k::experts_i8_down(R.eptr, R.tiles, nt, Ly.ty[2], Ly.eb[0] + Ly.eb[1], hq, hs, C, F, X.gu32, g_s);
+                k::moe_rows_combine(X.gu32, X.inv, X.wtr, T, c.K, C, X.tmp, g_s);
+                X.pf_layers[l % Work::kPfRing] = -1;
+                return;
+            }
         }
 #endif
         CU(cudaMemsetAsync(X.tmp, 0, (size_t) T * C * 4, g_s));
@@ -10708,7 +10789,10 @@ int main(int argc, char** argv) {
     std::vector<float> logits;
     double t_exp = 0;
     const double tp = now();
-    const bool all = !dump.empty();
+    // (IK2_PROMPT_LP=FILE: every prompt position's log-probabilities [T][n_vocab] F32 there, as --dump's
+    //  logprobs.f32 without the layers' dumps - two builds' numerics compared on the same prompt)
+    const char* lp_file = getenv("IK2_PROMPT_LP");
+    const bool all = !dump.empty() || (lp_file && *lp_file);
     int first_best = -1;
     const int T_sup = g_dev[0].W.T_sup;
     const int sub_chunk = std::min(g_dev[0].W.Tm, 512);
@@ -10770,7 +10854,8 @@ int main(int argc, char** argv) {
             const double ls = m + std::log(s);
             for (int v = 0; v < c.n_vocab; ++v) lp[t * c.n_vocab + v] = (float) (r[v] - ls);
         }
-        FILE* f = std::fopen((dump + "/logprobs.f32").c_str(), "wb");
+        FILE* f = std::fopen(!dump.empty() ? (dump + "/logprobs.f32").c_str() : lp_file, "wb");
+        if (!f) die("cannot write the prompt's log-probabilities");
         std::fwrite(lp.data(), 4, lp.size(), f);
         std::fclose(f);
         const float* r_last = logits.data() + (prompt.size() - 1) * c.n_vocab;

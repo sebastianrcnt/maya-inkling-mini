@@ -121,6 +121,23 @@ bool attn_flash_available();
 void moe_rows_combine(const float* y32, const int* inv, const float* wtr, int T, int K, int C, float* out,
                       cudaStream_t s);
 
+/// The prompt's routed experts on the INT8 tensor cores (ik2_prefill_i8.cu, IK2_PREFILL_I8=1): rows grouped by expert
+/// as moe_rows_combine reads them, tiles int4 {expert, first row, rows <= 128, 0}.  Activations as int8 with an F32
+/// scale a group of experts_i8_group(type) values (64, IK2_PREFILL_I8_KG=32: 32; Q8_0: 32); NVFP4 weights requantized
+/// to int8 a group (the sub-blocks at the group's largest scale exact), Q8_0 exact.  Not bit-identical to the FP16 path.
+/// Can the current GPU take these types and widths (sm_80+, all NVFP4 or all Q8_0)?
+bool experts_i8_available(int ty_gate, int ty_up, int ty_down, int C, int F);
+int experts_i8_group(int ty);
+/// q [T][C] int8, s [T][C / kg] = x16 [T][C] FP16 in groups of kg values (amax / 127)
+void quant_rows_i8(const uint16_t* x16, int T, int C, int kg, int8_t* q, float* s, cudaStream_t st);
+/// hq [rows][F] int8 + hs [rows][F / kg] = SwiGLU(xq[gidx[row]] . gate^T * sg[row], .. up^T * su[row])
+void experts_i8_gu(const uint8_t* const* eptr, const int* tiles, int n_tiles, int ty, size_t off_up,
+                   const int8_t* xq, const float* xs, const int* gidx, int C, int F, const float* sg,
+                   const float* su, float gcap, float ucap, int8_t* hq, float* hs, cudaStream_t s);
+/// y32 [rows][C] = h . down^T
+void experts_i8_down(const uint8_t* const* eptr, const int* tiles, int n_tiles, int ty, size_t off_down,
+                     const int8_t* hq, const float* hs, int C, int F, float* y32, cudaStream_t s);
+
 #ifdef MAYA_USE_HIP
 /// AMD, RDNA 3 / 3.5 / 4 (ik2_rdna.inc): the prompt's routed experts of a layer in three launches from their blocks.
 /// Rows: a token's pick each, grouped by expert in expert order; tiles: int4 {expert, first row, rows <= 32, 0} over
