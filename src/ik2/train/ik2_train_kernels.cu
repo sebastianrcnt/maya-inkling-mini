@@ -631,7 +631,8 @@ void bgemm_launch(dim3 grid, int Nout, int Kd, const __nv_bfloat16* Ah, const __
 // (k-steps of 64: one NVFP4 block a row; transposed, 64 rows of W x two blocks) with cp.async, decodes them to BF16 in
 // shared memory and runs the same m16n8k16 sums as bgemm_kernel in the same order - the same bits, without the decoded
 // copy's write and reads.  tiles: (expert, r0, r1); wp: the dense weight (no tiles)
-constexpr int FBK = 64, FAP = FBK + 8, FRAW = 4608;   // (raw bytes a stage: 128 rows x 36, or 64 rows x 72)
+constexpr int FBK = 64, FAP = FBK + 8, FRAW = 4608;
+constexpr int TBP = 128 + 8;   // (the transposed path's decoded tile: [64 k][TBP], 128 n)   // (raw bytes a stage: 128 rows x 36, or 64 rows x 72)
 __device__ __forceinline__ void cp4(void* dst, const void* src) {
     const unsigned d = (unsigned) __cvta_generic_to_shared(dst);
     asm volatile("cp.async.ca.shared.global [%0], [%1], 4;\n" ::"r"(d), "l"(src));
@@ -687,16 +688,14 @@ __global__ __launch_bounds__(256) void fp4gemm_kernel(int Nout, int Kd, const __
                 for (int t = 0; t < 8; ++t) split_bf16(v[t], hv[t], lv[t]);
                 *(uint4*) (sB + (size_t) row * FAP + c0 + j) = *(const uint4*) hv;
             }
-        } else {
+        } else {   // (W's rows k as they are: sB [64 k][128 n + 8]; the fragments by ldmatrix .trans)
             const int kr = tid >> 2, q = tid & 3, blk = q >> 1, c0 = (q & 1) * 32;
 #pragma unroll
             for (int j = 0; j < 32; j += 8) {
                 decode8<kTNVFP4>(rw + kr * 72 + blk * 36, nullptr, 0, 64, c0 + j, v);
 #pragma unroll
-                for (int t = 0; t < 8; ++t) {
-                    split_bf16(v[t], hv[t], lv[t]);
-                    sB[(size_t) (q * 32 + j + t) * FAP + kr] = hv[t];
-                }
+                for (int t = 0; t < 8; ++t) split_bf16(v[t], hv[t], lv[t]);
+                *(uint4*) (sB + (size_t) kr * TBP + q * 32 + j) = *(const uint4*) hv;
             }
         }
     };
@@ -735,9 +734,17 @@ __global__ __launch_bounds__(256) void fp4gemm_kernel(int Nout, int Kd, const __
                 }
 #pragma unroll
             for (int nt = 0; nt < 4; ++nt) {
-                const __nv_bfloat16* b0 = sB + (size_t) (wn + nt * 8 + g) * FAP + ks + 2 * t4;
-                bf[nt][0] = *(const uint32_t*) b0;
-                bf[nt][1] = *(const uint32_t*) (b0 + 8);
+                if constexpr (!TR) {
+                    const __nv_bfloat16* b0 = sB + (size_t) (wn + nt * 8 + g) * FAP + ks + 2 * t4;
+                    bf[nt][0] = *(const uint32_t*) b0;
+                    bf[nt][1] = *(const uint32_t*) (b0 + 8);
+                } else {
+                    const __nv_bfloat16* p = sB + (size_t) (ks + (lane & 15)) * TBP + wn + nt * 8;
+                    const unsigned a = (unsigned) __cvta_generic_to_shared(p);
+                    asm volatile("ldmatrix.sync.aligned.m8n8.x2.trans.shared.b16 {%0, %1}, [%2];\n"
+                                 : "=r"(bf[nt][0]), "=r"(bf[nt][1])
+                                 : "r"(a));
+                }
             }
 #pragma unroll
             for (int mt = 0; mt < MT; ++mt)
@@ -778,6 +785,135 @@ void fp4gemm_launch(dim3 grid, int Nout, int Kd, const __nv_bfloat16* Ah, const 
         attr = true;
     }
     fp4gemm_kernel<NS, BM, TR><<<grid, 256, sm, s>>>(Nout, Kd, Ah, Al, base, wp, rb, tx, M, Cm, ldc, alpha, beta);
+}
+
+// the same for Y = A W^T with the weight fragments decoded straight from the raw blocks in shared memory (no decoded
+// tile, no extra barrier, a third less shared memory): fragment (k 2 t4, 2 t4 + 1) of a sub-block is the low nibbles of
+// its bytes 2 t4, 2 t4 + 1 and (k + 8, k + 9) their high nibbles.  Values as wval decodes them - the same bits
+__device__ __forceinline__ uint32_t fp4_pair(uint32_t two, int hi, float sc) {
+    // two: bytes b0, b1 in the low 16 bits; hi: the high nibbles; -> bf16x2 (b0's value low)
+    const uint32_t c0 = hi ? (two >> 4) & 0xFu : two & 0xFu, c1 = hi ? (two >> 12) & 0xFu : (two >> 8) & 0xFu;
+    // signed magnitudes 0 1 2 3 4 6 8 12, -0 .. -12 as int8 bytes
+    const uint32_t l0 = 0x03020100u, l1 = 0x0C080604u, l2 = 0xFDFEFF00u, l3 = 0xF4F8FAFCu;
+    const int v0 = (int) (int8_t) (c0 < 8 ? __byte_perm(l0, l1, c0) : __byte_perm(l2, l3, c0 - 8));
+    const int v1 = (int) (int8_t) (c1 < 8 ? __byte_perm(l0, l1, c1) : __byte_perm(l2, l3, c1 - 8));
+    const __nv_bfloat162 h = __floats2bfloat162_rn((float) v0 * sc, (float) v1 * sc);
+    return *(const uint32_t*) &h;
+}
+template <int NS, int BM>
+__global__ __launch_bounds__(256) void fp4gemm_direct_kernel(int Nout, int Kd, const __nv_bfloat16* __restrict__ Ah,
+                                                             const __nv_bfloat16* __restrict__ Al,
+                                                             const uint8_t* const* base, const uint8_t* wp, size_t rb,
+                                                             const int* tile_x, int M, float* Cm, int ldc,
+                                                             const float* __restrict__ alpha, float beta) {
+    extern __shared__ __align__(16) unsigned char smem[];
+    constexpr int SA = NS * BM * FAP;
+    constexpr int MT = BM / 32;
+    __nv_bfloat16* sA = (__nv_bfloat16*) smem;
+    uint8_t* raw = smem + (size_t) 2 * SA * 2;
+    int r0, r1;
+    const uint8_t* W = wp;
+    if (tile_x) W = base[tile_x[3 * blockIdx.y]], r0 = tile_x[3 * blockIdx.y + 1], r1 = tile_x[3 * blockIdx.y + 2];
+    else r0 = blockIdx.y * BM, r1 = min(M, r0 + BM);
+    const int n0 = blockIdx.x * QBN2;
+    const __nv_bfloat16* Asrc[2] = {Ah, Al};
+    const int tid = threadIdx.x, lane = tid & 31, warp = tid >> 5;
+    const int wm = (warp >> 2) * (BM / 2), wn = (warp & 3) * 32, g = lane >> 2, t4 = lane & 3;
+    auto load = [&](int st, int k0) {
+        __nv_bfloat16* sa = sA + (size_t) st * SA;
+#pragma unroll
+        for (int h = 0; h < BM / 32; ++h) {
+            const int i = tid + 256 * h, row = i >> 3, c8 = i & 7;
+            const bool ok = r0 + row < r1;
+            const size_t ro = (size_t) (ok ? r0 + row : r0) * Kd + k0 + c8 * 8;
+#pragma unroll
+            for (int q = 0; q < NS; ++q) cp16(sa + ((size_t) q * BM + row) * FAP + c8 * 8, Asrc[q] + ro, ok);
+        }
+        uint8_t* rw = raw + st * FRAW;
+        for (int i = tid; i < FRAW / 4; i += 256)
+            cp4(rw + 4 * i, W + (size_t) (n0 + i / 9) * rb + (size_t) (k0 / 64) * 36 + 4 * (i % 9));
+        asm volatile("cp.async.commit_group;\n" ::);
+    };
+    float acc[MT][4][4];
+#pragma unroll
+    for (int i = 0; i < MT; ++i)
+#pragma unroll
+        for (int j = 0; j < 4; ++j)
+#pragma unroll
+            for (int q = 0; q < 4; ++q) acc[i][j][q] = 0.0f;
+    const int nk = Kd / FBK;
+    load(0, 0);
+    for (int kt = 0; kt < nk; ++kt) {
+        if (kt + 1 < nk) {
+            load((kt + 1) & 1, (kt + 1) * FBK);
+            asm volatile("cp.async.wait_group 1;\n" ::);
+        } else {
+            asm volatile("cp.async.wait_group 0;\n" ::);
+        }
+        __syncthreads();
+        const __nv_bfloat16* sa = sA + (size_t) (kt & 1) * SA;
+        const uint8_t* rw = raw + (kt & 1) * FRAW;
+#pragma unroll
+        for (int ks = 0; ks < FBK; ks += 16) {
+            const int sb = ks >> 4;
+            uint32_t af[NS][MT][4], bf[4][2];
+#pragma unroll
+            for (int q = 0; q < NS; ++q)
+#pragma unroll
+                for (int mt = 0; mt < MT; ++mt) {
+                    const __nv_bfloat16* a0 = sa + ((size_t) q * BM + wm + mt * 16 + g) * FAP + ks + 2 * t4;
+                    af[q][mt][0] = *(const uint32_t*) a0;
+                    af[q][mt][1] = *(const uint32_t*) (a0 + 8 * FAP);
+                    af[q][mt][2] = *(const uint32_t*) (a0 + 8);
+                    af[q][mt][3] = *(const uint32_t*) (a0 + 8 * FAP + 8);
+                }
+#pragma unroll
+            for (int nt = 0; nt < 4; ++nt) {
+                const uint8_t* blk = rw + (wn + nt * 8 + g) * 36;
+                const float sc = ue4m3(blk[sb]);
+                const uint32_t two = *(const uint16_t*) (blk + 4 + sb * 8 + 2 * t4);
+                bf[nt][0] = fp4_pair(two, 0, sc);
+                bf[nt][1] = fp4_pair(two, 1, sc);
+            }
+#pragma unroll
+            for (int mt = 0; mt < MT; ++mt)
+#pragma unroll
+                for (int nt = 0; nt < 4; ++nt) {
+                    if constexpr (NS == 2) mma_bf16(acc[mt][nt], af[1][mt], bf[nt]);
+                    mma_bf16(acc[mt][nt], af[0][mt], bf[nt]);
+                }
+        }
+        __syncthreads();
+    }
+#pragma unroll
+    for (int mt = 0; mt < MT; ++mt)
+#pragma unroll
+        for (int h = 0; h < 2; ++h) {
+            const int row = r0 + wm + mt * 16 + g + 8 * h;
+            if (row >= r1) continue;
+            const float al = alpha ? alpha[row] : 1.0f;
+#pragma unroll
+            for (int nt = 0; nt < 4; ++nt)
+#pragma unroll
+                for (int q = 0; q < 2; ++q) {
+                    const int col = n0 + wn + nt * 8 + 2 * t4 + q;
+                    float* c = Cm + (size_t) row * ldc + col;
+                    *c = beta == 0.0f ? acc[mt][nt][2 * h + q] * al
+                                      : fmaf(acc[mt][nt][2 * h + q], al, __fmul_rn(beta, *c));
+                }
+        }
+}
+template <int NS, int BM>
+void fp4direct_launch(dim3 grid, int Nout, int Kd, const __nv_bfloat16* Ah, const __nv_bfloat16* Al,
+                      const uint8_t* const* base, const uint8_t* wp, size_t rb, const int* tx, int M, float* Cm,
+                      int ldc, const float* alpha, float beta, cudaStream_t s) {
+    const size_t sm = (size_t) 2 * NS * BM * FAP * 2 * 2 + 2 * FRAW;
+    static bool attr = false;
+    if (!attr) {
+        TCU(cudaFuncSetAttribute(fp4gemm_direct_kernel<NS, BM>, cudaFuncAttributeMaxDynamicSharedMemorySize, (int) sm));
+        attr = true;
+    }
+    fp4gemm_direct_kernel<NS, BM><<<grid, 256, sm, s>>>(Nout, Kd, Ah, Al, base, wp, rb, tx, M, Cm, ldc, alpha, beta);
 }
 size_t qk_scratch_bytes() {
     static const size_t b = (getenv("IK2_TRAIN_QSCRATCH_MB") ? (size_t) std::atol(getenv("IK2_TRAIN_QSCRATCH_MB"))
@@ -831,7 +967,13 @@ bool qgemm_fast(const QMat& W, bool trans, const uint8_t* const* base, const std
         const dim3 grid((unsigned) (Nout / QBN2), (unsigned) (d ? tx.size() / 3 : (rows + BMf - 1) / BMf));
         const auto* wp = (const uint8_t*) W.p;
 #define FG(ns, bm, tr) fp4gemm_launch<ns, bm, tr>(grid, Nout, Kd, ah, al, base, wp, rb, d, rows, Cm, ldc, alpha, beta, s)
-        if (NS == 2) {
+        static const bool direct = !(getenv("IK2_TRAIN_QDIRECT") && !std::atoi(getenv("IK2_TRAIN_QDIRECT")));
+#define FD(ns, bm) fp4direct_launch<ns, bm>(grid, Nout, Kd, ah, al, base, wp, rb, d, rows, Cm, ldc, alpha, beta, s)
+        if (direct && !trans) {
+            if (NS == 2) FD(2, 64);
+            else if (BMf == 128) FD(1, 128);
+            else FD(1, 64);
+        } else if (NS == 2) {
             if (trans) FG(2, 64, true);
             else FG(2, 64, false);
         } else if (BMf == 128) {
@@ -842,6 +984,7 @@ bool qgemm_fast(const QMat& W, bool trans, const uint8_t* const* base, const std
             else FG(1, 64, false);
         }
 #undef FG
+#undef FD
         TCU(cudaGetLastError());
         return true;
     }
