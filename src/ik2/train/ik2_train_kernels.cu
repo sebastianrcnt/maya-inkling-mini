@@ -609,8 +609,8 @@ __global__ __launch_bounds__(256) void bgemm_kernel(int Nout, int Kd, const __nv
                 for (int q = 0; q < 2; ++q) {
                     const int col = n0 + wn + nt * 8 + 2 * t4 + q;
                     float* c = Cm + (size_t) row * ldc + col;
-                    const float v = acc[mt][nt][2 * h + q] * al;
-                    *c = beta == 0.0f ? v : beta * *c + v;
+                    // (rounded as the tc kernel compiles it: acc al + beta c, the first product fused)
+                    *c = beta == 0.0f ? acc[mt][nt][2 * h + q] * al : fmaf(acc[mt][nt][2 * h + q], al, __fmul_rn(beta, *c));
                 }
         }
 }
@@ -762,8 +762,8 @@ __global__ __launch_bounds__(256) void fp4gemm_kernel(int Nout, int Kd, const __
                 for (int q = 0; q < 2; ++q) {
                     const int col = n0 + wn + nt * 8 + 2 * t4 + q;
                     float* c = Cm + (size_t) row * ldc + col;
-                    const float v = acc[mt][nt][2 * h + q] * al;
-                    *c = beta == 0.0f ? v : beta * *c + v;
+                    // (rounded as the tc kernel compiles it: acc al + beta c, the first product fused)
+                    *c = beta == 0.0f ? acc[mt][nt][2 * h + q] * al : fmaf(acc[mt][nt][2 * h + q], al, __fmul_rn(beta, *c));
                 }
         }
 }
@@ -2091,6 +2091,12 @@ __global__ __launch_bounds__(256) void attn_dlogits_lse_kernel(ChunkRows cr, flo
     if (threadIdx.x < DR) dr[((size_t) t * cr.H + h) * DR + threadIdx.x] = red[threadIdx.x];
     if (threadIdx.x == 0) dsink[(size_t) t * cr.H + h] = -expf(sink[(size_t) t * cr.H + h] - ls) * delta;
 }
+// fast mode (IK2_TRAIN_TF32=1): the attention GEMMs batched over a group's heads (dk, dv over their rows stacked);
+// otherwise one GEMM a head, as before - the exact path's bits unchanged
+bool attn_fast() {
+    static const bool on = getenv("IK2_TRAIN_TF32") && std::atoi(getenv("IK2_TRAIN_TF32"));
+    return on;
+}
 bool flash_ok(const AttnShape& a) {
     static const bool on = getenv("IK2_TRAIN_TF32") && std::atoi(getenv("IK2_TRAIN_TF32")) &&
                            !(getenv("IK2_TRAIN_FLASH") && !std::atoi(getenv("IK2_TRAIN_FLASH")));
@@ -2129,12 +2135,24 @@ void attn_fwd(const AttnShape& a, const float* q, const float* k, const float* v
             const ChunkRows cr = chunk_rows(a, t0, Tq, g);
             float* L = scratch;
             const int h0 = g * GQA;   // (the group's heads, one batched call each: head j's q / o columns at j D)
-            sgemm_batched(false, true, Tq, cr.nk, a.D, 1.0f, q + (size_t) t0 * HD + h0 * a.D, HD, a.D,
-                          k + (size_t) cr.k0 * KD + g * a.D, KD, 0, 0.0f, L, cr.nk, (long long) Tq * cr.nk, GQA, s);
+            if (attn_fast()) {
+                sgemm_batched(false, true, Tq, cr.nk, a.D, 1.0f, q + (size_t) t0 * HD + h0 * a.D, HD, a.D,
+                              k + (size_t) cr.k0 * KD + g * a.D, KD, 0, 0.0f, L, cr.nk, (long long) Tq * cr.nk, GQA, s);
+            } else {
+                for (int j = 0; j < GQA; ++j)
+                    sgemm(false, true, Tq, cr.nk, a.D, 1.0f, q + (size_t) t0 * HD + (h0 + j) * a.D, HD,
+                          k + (size_t) cr.k0 * KD + g * a.D, KD, 0.0f, L + (size_t) j * Tq * cr.nk, cr.nk, s);
+            }
             ATTN_PROBS(GQA * Tq, s, cr, L, r, sink, proj, nullptr);
-            sgemm_batched(false, false, Tq, a.D, cr.nk, 1.0f, L, cr.nk, (long long) Tq * cr.nk,
-                          v + (size_t) cr.k0 * KD + g * a.D, KD, 0, 0.0f, o + (size_t) t0 * HD + h0 * a.D, HD, a.D,
-                          GQA, s);
+            if (attn_fast()) {
+                sgemm_batched(false, false, Tq, a.D, cr.nk, 1.0f, L, cr.nk, (long long) Tq * cr.nk,
+                              v + (size_t) cr.k0 * KD + g * a.D, KD, 0, 0.0f, o + (size_t) t0 * HD + h0 * a.D, HD, a.D,
+                              GQA, s);
+            } else {
+                for (int j = 0; j < GQA; ++j)
+                    sgemm(false, false, Tq, a.D, cr.nk, 1.0f, L + (size_t) j * Tq * cr.nk, cr.nk,
+                          v + (size_t) cr.k0 * KD + g * a.D, KD, 0.0f, o + (size_t) t0 * HD + (h0 + j) * a.D, HD, s);
+            }
         }
     }
 }
@@ -2161,10 +2179,19 @@ void attn_bwd(const AttnShape& a, const float* q, const float* k, const float* v
             const float* Vg = v + (size_t) cr.k0 * KD + g * a.D;
             const int h0 = g * GQA;
             const long long LS = (long long) Tq * cr.nk;
-            sgemm_batched(false, true, Tq, cr.nk, a.D, 1.0f, q + (size_t) t0 * HD + h0 * a.D, HD, a.D, Kg, KD, 0, 0.0f,
-                          P, cr.nk, LS, GQA, s);
-            sgemm_batched(false, true, Tq, cr.nk, a.D, 1.0f, dout + (size_t) t0 * HD + h0 * a.D, HD, a.D, Vg, KD, 0,
-                          0.0f, dP, cr.nk, LS, GQA, s);
+            if (attn_fast()) {
+                sgemm_batched(false, true, Tq, cr.nk, a.D, 1.0f, q + (size_t) t0 * HD + h0 * a.D, HD, a.D, Kg, KD, 0,
+                              0.0f, P, cr.nk, LS, GQA, s);
+                sgemm_batched(false, true, Tq, cr.nk, a.D, 1.0f, dout + (size_t) t0 * HD + h0 * a.D, HD, a.D, Vg, KD, 0,
+                              0.0f, dP, cr.nk, LS, GQA, s);
+            } else {
+                for (int j = 0; j < GQA; ++j) {
+                    sgemm(false, true, Tq, cr.nk, a.D, 1.0f, q + (size_t) t0 * HD + (h0 + j) * a.D, HD, Kg, KD, 0.0f,
+                          P + (size_t) j * LS, cr.nk, s);
+                    sgemm(false, true, Tq, cr.nk, a.D, 1.0f, dout + (size_t) t0 * HD + (h0 + j) * a.D, HD, Vg, KD,
+                          0.0f, dP + (size_t) j * LS, cr.nk, s);
+                }
+            }
             if (fl && cr.nk <= 4096) {
 #define DLSE(D, N) attn_dlogits_lse_kernel<D, N><<<GQA * Tq, 256, 0, s>>>(cr, P, dP, lse, r, sink, proj, dr, dsink)
                 if (a.d_rel == 16) {
@@ -2180,6 +2207,20 @@ void attn_bwd(const AttnShape& a, const float* q, const float* k, const float* v
             } else {
                 ATTN_PROBS(GQA * Tq, s, cr, P, r, sink, proj, ps);
                 ATTN_DLOGITS(GQA * Tq, s, cr, P, dP, ps, proj, dr, dsink);
+            }
+            if (!attn_fast()) {   // (as before: dq, dk, dv a head at a time)
+                for (int j = 0; j < GQA; ++j) {
+                    const int h = h0 + j;
+                    const float* Pj = P + (size_t) j * LS;
+                    const float* dLj = dP + (size_t) j * LS;
+                    sgemm(false, false, Tq, a.D, cr.nk, 1.0f, dLj, cr.nk, Kg, KD, 0.0f,
+                          dq + (size_t) t0 * HD + h * a.D, HD, s);
+                    sgemm(true, false, cr.nk, a.D, Tq, 1.0f, dLj, cr.nk, q + (size_t) t0 * HD + h * a.D, HD, 1.0f,
+                          dk + (size_t) cr.k0 * KD + g * a.D, KD, s);
+                    sgemm(true, false, cr.nk, a.D, Tq, 1.0f, Pj, cr.nk, dout + (size_t) t0 * HD + h * a.D, HD, 1.0f,
+                          dv + (size_t) cr.k0 * KD + g * a.D, KD, s);
+                }
+                continue;
             }
             sgemm_batched(false, false, Tq, a.D, cr.nk, 1.0f, dP, cr.nk, LS, Kg, KD, 0, 0.0f,
                           dq + (size_t) t0 * HD + h0 * a.D, HD, a.D, GQA, s);

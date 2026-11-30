@@ -30,7 +30,22 @@ TOL_SCALE = 1.0   # (test_e2e / test_pack: 10 with the tensor-core GEMM, ik2t.TO
 ATT_TOL = 100.0 if os.environ.get("IK2_TRAIN_TF32", "0") not in ("", "0") else 1.0   # (fast mode: TF32 attention, fused)
 
 
+DUMP = {}   # (IK2T_DUMP=path.npz: every checked GPU result saved, to compare two builds bit for bit)
+
+
+def _dump():
+    if DUMP:
+        np.savez(os.environ["IK2T_DUMP"], **DUMP)
+
+
+if os.environ.get("IK2T_DUMP"):
+    import atexit
+    atexit.register(_dump)
+
+
 def check(name, got, ref, tol=2e-5):
+    if os.environ.get("IK2T_DUMP"):
+        DUMP[f"{len(DUMP):03d} {name}"] = np.array(got, dtype=np.float32 if np.asarray(got).dtype != np.int32 else np.int32)
     tol *= TOL_SCALE
     got = np.asarray(got, dtype=np.float64)
     ref = ref.detach().numpy() if isinstance(ref, torch.Tensor) else np.asarray(ref, dtype=np.float64)

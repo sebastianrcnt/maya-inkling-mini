@@ -97,7 +97,7 @@ tr::TModel train_view(Model& M, std::vector<const uint8_t**>& dn_tabs) {
 }
 
 struct TrainCli {
-    int steps = 0, from = 1, rank = 16, q_chunk = 1024;
+    int steps = 0, from = 1, rank = 16, q_chunk = 0;   // (q_chunk 0: as the server picks)
     float lr = 1e-4f, alpha = 16.0f, max_norm = 1.0f;
     bool host_ckpt = true;
     std::string out;   // the adapters' F32 values (and a .json beside them with where each sits)
@@ -131,7 +131,7 @@ int train_cli(Model& M, const std::vector<int>& prompt, const TrainCli& a) {
     tr::LoraCfg lc;
     lc.rank = a.rank, lc.alpha = a.alpha;
     tr::TrainOpts o;
-    o.T = T, o.q_chunk = a.q_chunk, o.ckpt_host = a.host_ckpt;
+    o.T = T, o.q_chunk = a.q_chunk ? a.q_chunk : (getenv("IK2_TRAIN_TF32") && std::atoi(getenv("IK2_TRAIN_TF32")) ? 1024 : 256), o.ckpt_host = a.host_ckpt;
     size_t f0 = 0, tot = 0;
     CU(cudaMemGetInfo(&f0, &tot));
     tr::Trainer trn(V, lc, o);
@@ -280,6 +280,8 @@ std::string train_resume(Model& M, TrainJob& J, int T) {
     o.T = T;
     o.ckpt_host = !(getenv("IK2_TRAIN_CKPT") && std::string(getenv("IK2_TRAIN_CKPT")) == "vram");
     if (g_train_preempt_on) o.cancel = &g_train_cancel;
+    // queries a chunk: IK2_TRAIN_QCHUNK, else 1024 in fast mode (IK2_TRAIN_TF32) and 256 on the exact path (its bits)
+    o.q_chunk = getenv("IK2_TRAIN_TF32") && std::atoi(getenv("IK2_TRAIN_TF32")) ? 1024 : 256;
     if (const char* e = getenv("IK2_TRAIN_QCHUNK")) o.q_chunk = std::max(16, std::atoi(e));
     g_tres = &J;
     try {
