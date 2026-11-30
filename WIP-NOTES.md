@@ -25,3 +25,26 @@ route/pack/combine 2.88 -> 1.34 s, attention 5.2-5.4 s unchanged.
 Accuracy, natural 8K prompt (repo docs): final kernel KL mean 7.3e-3 (median 1.8e-3, p99 6.4e-2), top-1 97.1%,
 ppl 3.9360 -> 3.9506; before the bias change, KL 6.9e-3 and ppl 3.9377; KG32 about the same.
 Kernels: gate/up ~80 TOPS, down ~85 TOPS (int8 peak 284): latency- and issue-bound (ALU decode, MIO, barriers).
+
+## Kernel optimization (35f8ed56): warp specialization
+
+- 4 producer warps (cp.async token rows, NVFP4/Q8_0 decode to an int8 smem ring, 4 stages of K=64) + 8 consumer warps
+  (ldmatrix + mma + scaling), named FULL/EMPTY barriers. 384 threads, 168 regs, no spills anywhere.
+- Kernel bench (layer visit, chunk 4096): NVFP4 KG64 gate/up 4.17 -> 3.46 ms (83 -> 100 TOPS), down 2.04 -> 1.68 ms
+  (85 -> 103 TOPS). KG32: 76/78 -> 78/80 TOPS.
+- ncu: still about 36% tensor pipe. Producer-bound: about 580 instructions per producer warp per stage, and one producer
+  warp per scheduler runs that as a serial chain (about 2.8k clk per stage vs about 1k of MMA).
+- Tried and dropped:
+  - Loads two stages ahead: gate/up 3.9 ms, slower.
+  - 8 producer warps (2 threads a row, 512 threads, 128-reg cap): 80/87 TOPS, worse.
+- e2e I8 tok/s, before (prod 91bcc71a) -> after:
+  - 8K: 4428 -> 4639
+  - 64K: 3734 -> 3841
+  - 160K: 2813 -> 2877
+  - KG32 after: 4345 / 3615 / 2752
+- nat8k vs off:
+  - after: KL 6.91e-3, top-1 97.11%, ppl 3.9377
+  - before: KL 7.32e-3, top-1 97.12%, ppl 3.9506
+  - after KG32: KL 7.02e-3, top-1 97.17%, ppl 3.9418
+- Next lever, not done: cut decode instructions per value, or amortize decode over more tokens a block (BT 256 needs
+  more accumulator registers than sm_86 gives at this tile).
