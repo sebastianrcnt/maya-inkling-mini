@@ -24,6 +24,7 @@
 // seams.  Settings (IK2_*): docs/SETTINGS.md.
 #include "ik2_cpu.hpp"
 #include "ik2_draft.hpp"
+#include "ik2_session_disk.h"
 #include "ik2_kernels.cuh"
 #include "ik2_lane.hpp"
 #include "ik2_off.cuh"
@@ -9707,15 +9708,10 @@ int main(int argc, char** argv) {
         // rows), and taken up again by a request that starts with that session's tokens.  Agents that take turns on
         // one engine (a coding agent and its subagents, two chats) then each read only their new tokens.  Least
         // recently used goes first past the budget; a session shorter than IK2_SESSION_CACHE_MIN (1024) is not kept.
-        struct Stash {
-            std::vector<int> tok;                           // the session's tokens up to its snapshot (pos)
-            std::vector<uint64_t> sig;
-            int pos = 0;
-            std::vector<std::vector<float>> h;              // [visit * 4 + conv]
-            std::vector<std::vector<uint8_t>> kv_k, kv_v;   // [visit]: a full layer's rows 0 .. pos - 1, a window's Snap copy
-            std::vector<uint8_t> draft;
+        struct Stash : ik2::sdisk::Data {   // (tok, sig, pos, h, kv_k, kv_v, draft)
             size_t bytes = 0;
             uint64_t used = 0;
+            uint64_t wid = 0;   // (its write to the disk tier: waited for before it changes or goes)
         };
         std::list<Stash> stash;
         size_t sc_budget = getenv("IK2_SESSION_CACHE_GB")
@@ -9734,6 +9730,28 @@ int main(int argc, char** argv) {
         if (sc_budget)
             std::fprintf(stderr, "session cache: up to %.1f GiB of host RAM, sessions of %d tokens or more\n",
                          sc_budget / 1073741824.0, sc_min);
+        // its disk tier (IK2_SESSION_DISK_DIR, IK2_SESSION_DISK_GB: ik2_session_disk.h), under the RAM cache
+        ik2::sdisk::Tier disk;
+        if (const char* dd = getenv("IK2_SESSION_DISK_DIR"); dd && *dd) {
+            const size_t cap = (size_t) (std::max(0.0, getenv("IK2_SESSION_DISK_GB") ? std::atof(getenv("IK2_SESSION_DISK_GB"))
+                                                                                     : 64.0) * 1073741824.0);
+            if (!sc_budget) {
+                std::fprintf(stderr, "session cache disk tier: off (it needs the RAM cache, IK2_SESSION_CACHE_GB)\n");
+            } else {
+                uint64_t key = ik2::sdisk::hash_str(0, "ik2 session v1");
+                key = ik2::sdisk::file_id(key, "/proc/self/exe");
+                key = ik2::sdisk::file_id(key, model);
+                key = ik2::sdisk::file_id(key, draft_path);
+                for (int i = 0; i < argc; ++i) key = ik2::sdisk::hash_str(key, argv[i]) + 1;
+                key = ik2::sdisk::env_id(key);
+                const int64_t dims[5] = {(int64_t) KD, (int64_t) C, (int64_t) kv_elem_b, (int64_t) g_kv_fp8,
+                                         (int64_t) M.V.size()};
+                key = ik2::sdisk::hash_bytes(key, dims, sizeof dims);
+                std::string note;
+                if (disk.init(dd, cap, key, note)) std::fprintf(stderr, "session cache disk tier: %s\n", note.c_str());
+                else std::fprintf(stderr, "session cache disk tier: off (%s)\n", note.c_str());
+            }
+        }
         auto full_kv = [&](const Layer& Ly) { return !(Ly.sliding && Ly.kv_cap < ctx); };
         // the session on the GPU (its latest snapshot) into the cache; `keep`: an entry not to evict or replace
         auto stash_put = [&](std::list<Stash>::iterator keep) {
@@ -9750,7 +9768,7 @@ int main(int argc, char** argv) {
                 bool prefix = it != keep && it->pos <= pos;
                 for (int i = 0; prefix && i < it->pos; ++i)
                     prefix = it->tok[i] == hist[i] && sig_at(it->sig, i) == sig_at(hist_sig, i);
-                if (prefix) sc_bytes -= it->bytes, it = stash.erase(it);
+                if (prefix) disk.wait(it->wid), sc_bytes -= it->bytes, it = stash.erase(it);
                 else ++it;
             }
             const double ts = now();
@@ -9789,6 +9807,7 @@ int main(int argc, char** argv) {
                 for (auto it = stash.begin(); it != stash.end(); ++it)
                     if (it != keep && (lru == stash.end() || it->used < lru->used)) lru = it;
                 if (lru == stash.end()) return;
+                disk.wait(lru->wid);
                 sc_bytes -= lru->bytes;
                 stash.erase(lru);
             }
@@ -9797,6 +9816,7 @@ int main(int argc, char** argv) {
             std::fprintf(stderr, "session cache: put aside %d tokens (%.0f MiB) in %.0f ms; %zu sessions, %.1f GiB\n", pos,
                          s.bytes / 1048576.0, (now() - ts) * 1e3, stash.size() + 1, sc_bytes / 1073741824.0);
             stash.push_back(std::move(s));
+            stash.back().wid = disk.put(&stash.back());   // (written in the background)
         };
         // the cached session a request starts with (its tokens, then at least one more): the longest
         auto stash_find = [&](const std::vector<int>& ids, const std::vector<uint64_t>& sig) {
@@ -9814,6 +9834,7 @@ int main(int argc, char** argv) {
         auto stash_take = [&](std::list<Stash>::iterator it) {
             const double ts = now();
             Stash& s = *it;
+            disk.wait(s.wid);   // (its buffers move out below)
             lend_check(M, s.pos);   // (experts lent the K / V rows it writes given back first)
             Snap& sn = snaps[snap_next];
             snap_next = (snap_next + 1) % (int) snaps.size();
@@ -10692,7 +10713,7 @@ int main(int argc, char** argv) {
             }
             auto hsig = [&](size_t i) { return i < hist_sig.size() ? hist_sig[i] : (uint64_t) 0; };
             while (L < hist.size() && L < ids.size() && hist[L] == ids[L] && hsig(L) == sig[L]) ++L;
-            if (sc_budget && !stash.empty()) {
+            if (sc_budget && (!stash.empty() || disk.on())) {
                 // what the session on the GPU gives this request (a continuation, or a snapshot to go back to)
                 // against the cached session it starts with: the longer one goes on
                 size_t here = 0;
@@ -10703,6 +10724,38 @@ int main(int argc, char** argv) {
                         if (sn.pos >= 0 && sn.pos <= (int) L && sn.pos < (int) ids.size()) here = std::max(here, (size_t) sn.pos);
                 }
                 auto it = stash_find(ids, sig);
+                // (the disk tier, for a longer one than RAM has: read into the RAM cache first)
+                ik2::sdisk::Entry de;
+                if (disk.find(ids, sig, std::max((int) here, it != stash.end() ? it->pos : 0), de)) {
+                    const double ts = now();
+                    Stash s;
+                    std::string err;
+                    if (disk.load(de, s, err)) {
+                        s.bytes = s.tok.size() * 4 + s.sig.size() * 8 + s.draft.size();
+                        for (auto& v : s.h) s.bytes += v.size() * 4;
+                        for (size_t l = 0; l < s.kv_k.size(); ++l) s.bytes += s.kv_k[l].size() + s.kv_v[l].size();
+                        bool fits = s.bytes <= sc_budget;
+                        while (fits && sc_bytes + s.bytes > sc_budget) {   // (the least recently used first)
+                            auto lru = stash.begin();
+                            for (auto j = stash.begin(); j != stash.end(); ++j)
+                                if (j->used < lru->used) lru = j;
+                            if (lru == stash.end()) break;
+                            disk.wait(lru->wid);
+                            sc_bytes -= lru->bytes;
+                            stash.erase(lru);
+                        }
+                        if (fits) {
+                            s.used = ++sc_clock;
+                            sc_bytes += s.bytes;
+                            std::fprintf(stderr, "session cache: read %d tokens (%.0f MiB) from disk in %.0f ms\n", s.pos,
+                                         s.bytes / 1048576.0, (now() - ts) * 1e3);
+                            stash.push_back(std::move(s));
+                            it = std::prev(stash.end());
+                        }
+                    } else {
+                        std::fprintf(stderr, "session cache disk tier: %s\n", err.c_str());
+                    }
+                }
                 if (it != stash.end() && (size_t) it->pos > here) {
                     it->used = ++sc_clock;
                     stash_put(it);   // (the session on the GPU first: this request replaces it)
@@ -10881,6 +10934,17 @@ int main(int argc, char** argv) {
                 return pick_among(o, cd, temp, [&](std::vector<std::pair<float, int>>& x) { return pick_top(x); });
             };
             int greedy_tok = temp <= 0 && !last.empty() ? (starts.on() ? among(last.data()) : pick(last.data())) : -1;
+            // IK2_SERVE_LOGITS_OUT=FILE (measurement): each request's logits after its prompt appended there - the
+            // vocabulary's (kind 0, n_vocab F32), or the device's candidates (kind 1, n then n F32 values, n int32 ids)
+            if (const char* lf = getenv("IK2_SERVE_LOGITS_OUT")) {
+                if (FILE* f = std::fopen(lf, "ab")) {
+                    const int32_t hd[2] = {last.empty() ? 1 : 0, last.empty() ? g_cand.n : (int32_t) last.size()};
+                    std::fwrite(hd, 4, 2, f);
+                    if (!last.empty()) std::fwrite(last.data(), 4, last.size(), f);
+                    else if (g_cand.n > 0) std::fwrite(g_cand.val, 4, (size_t) g_cand.n, f), std::fwrite(g_cand.idx, 4, (size_t) g_cand.n, f);
+                    std::fclose(f);
+                }
+            }
             stat_t = t1;
             unsigned long long ph0 = 0, pn0 = 0;
             pick_counts(0, ph0, pn0);
