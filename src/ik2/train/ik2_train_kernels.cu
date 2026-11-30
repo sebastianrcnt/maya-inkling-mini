@@ -86,9 +86,18 @@ __device__ float block_max(float v) {
 template <int NMAX>
 __device__ void block_sums(float* v, int n, float* sh, float* out) {
     const int lane = threadIdx.x & 31, w = threadIdx.x >> 5, nw = blockDim.x >> 5;
-    for (int i = 0; i < n; ++i) {
-        const float x = warp_sum(v[i]);
-        if (lane == 0) sh[w * NMAX + i] = x;
+    if constexpr (NMAX <= 32) {   // (unrolled: v stays in registers)
+#pragma unroll
+        for (int i = 0; i < NMAX; ++i)
+            if (i < n) {
+                const float x = warp_sum(v[i]);
+                if (lane == 0) sh[w * NMAX + i] = x;
+            }
+    } else {
+        for (int i = 0; i < n; ++i) {
+            const float x = warp_sum(v[i]);
+            if (lane == 0) sh[w * NMAX + i] = x;
+        }
     }
     __syncthreads();
     for (int i = threadIdx.x; i < n; i += blockDim.x) {
@@ -495,7 +504,7 @@ __device__ __forceinline__ void cp16(void* dst, const void* src, bool ok) {
 }
 constexpr int QBN2 = 128;
 // tiles: tile_x[3 i .. 3 i + 2] = (the batch's matrix, r0, r1); none: 64-row tiles of M rows, matrix 0
-template <int NS, int NB>
+template <int NS, int NB, int BM>
 __global__ __launch_bounds__(256) void bgemm_kernel(int Nout, int Kd, const __nv_bfloat16* __restrict__ Ah,
                                                     const __nv_bfloat16* __restrict__ Al,
                                                     const __nv_bfloat16* __restrict__ Bh,
@@ -503,25 +512,27 @@ __global__ __launch_bounds__(256) void bgemm_kernel(int Nout, int Kd, const __nv
                                                     const int* tile_x, int M, float* Cm, int ldc,
                                                     const float* __restrict__ alpha, float beta) {
     extern __shared__ __align__(16) unsigned char smem[];
-    constexpr int SA = NS * QBM * TPAD, SB = NB * QBN2 * TPAD, ST = SA + SB;   // (bf16 values a stage)
+    constexpr int SA = NS * BM * TPAD, SB = NB * QBN2 * TPAD, ST = SA + SB;   // (bf16 values a stage)
+    constexpr int MT = BM / 32;   // (16-row m-tiles a warp: 8 warps as 2 x 4, warp tiles BM / 2 x 32)
     __nv_bfloat16* sm = (__nv_bfloat16*) smem;
     int r0, r1, mj = 0;
     if (tile_x) mj = tile_x[3 * blockIdx.x], r0 = tile_x[3 * blockIdx.x + 1], r1 = tile_x[3 * blockIdx.x + 2];
-    else r0 = blockIdx.x * QBM, r1 = min(M, r0 + QBM);
+    else r0 = blockIdx.x * BM, r1 = min(M, r0 + BM);
     const int n0 = blockIdx.y * QBN2;
     const __nv_bfloat16* Bsrc[2] = {Bh + (size_t) mj * bstride, NB == 2 ? Bl + (size_t) mj * bstride : nullptr};
     const __nv_bfloat16* Asrc[2] = {Ah, Al};
     const int tid = threadIdx.x, lane = tid & 31, warp = tid >> 5;
-    const int wm = (warp >> 2) * 32, wn = (warp & 3) * 32, g = lane >> 2, t4 = lane & 3;
+    const int wm = (warp >> 2) * (BM / 2), wn = (warp & 3) * 32, g = lane >> 2, t4 = lane & 3;
     auto load = [&](int st, int k0) {
         __nv_bfloat16* sa = sm + (size_t) st * ST;
         __nv_bfloat16* sb = sa + SA;
-        {
-            const int row = tid >> 2, c4 = tid & 3;
+#pragma unroll
+        for (int h = 0; h < BM / 64; ++h) {
+            const int i = tid + 256 * h, row = i >> 2, c4 = i & 3;
             const bool ok = r0 + row < r1;
             const size_t ro = (size_t) (ok ? r0 + row : r0) * Kd + k0 + c4 * 8;
 #pragma unroll
-            for (int s = 0; s < NS; ++s) cp16(sa + ((size_t) s * QBM + row) * TPAD + c4 * 8, Asrc[s] + ro, ok);
+            for (int s = 0; s < NS; ++s) cp16(sa + ((size_t) s * BM + row) * TPAD + c4 * 8, Asrc[s] + ro, ok);
         }
 #pragma unroll
         for (int h = 0; h < 2; ++h) {
@@ -532,9 +543,9 @@ __global__ __launch_bounds__(256) void bgemm_kernel(int Nout, int Kd, const __nv
         }
         asm volatile("cp.async.commit_group;\n" ::);
     };
-    float acc[2][4][4];
+    float acc[MT][4][4];
 #pragma unroll
-    for (int i = 0; i < 2; ++i)
+    for (int i = 0; i < MT; ++i)
 #pragma unroll
         for (int j = 0; j < 4; ++j)
 #pragma unroll
@@ -553,12 +564,12 @@ __global__ __launch_bounds__(256) void bgemm_kernel(int Nout, int Kd, const __nv
         const __nv_bfloat16* sb = sa + SA;
 #pragma unroll
         for (int ks = 0; ks < QBK; ks += 16) {
-            uint32_t af[NS][2][4], bf[NB][4][2];
+            uint32_t af[NS][MT][4], bf[NB][4][2];
 #pragma unroll
             for (int s = 0; s < NS; ++s)
 #pragma unroll
-                for (int mt = 0; mt < 2; ++mt) {
-                    const __nv_bfloat16* a0 = sa + ((size_t) s * QBM + wm + mt * 16 + g) * TPAD + ks + 2 * t4;
+                for (int mt = 0; mt < MT; ++mt) {
+                    const __nv_bfloat16* a0 = sa + ((size_t) s * BM + wm + mt * 16 + g) * TPAD + ks + 2 * t4;
                     af[s][mt][0] = *(const uint32_t*) a0;
                     af[s][mt][1] = *(const uint32_t*) (a0 + 8 * TPAD);
                     af[s][mt][2] = *(const uint32_t*) (a0 + 8);
@@ -573,7 +584,7 @@ __global__ __launch_bounds__(256) void bgemm_kernel(int Nout, int Kd, const __nv
                     bf[s][nt][1] = *(const uint32_t*) (b0 + 8);
                 }
 #pragma unroll
-            for (int mt = 0; mt < 2; ++mt)
+            for (int mt = 0; mt < MT; ++mt)
 #pragma unroll
                 for (int nt = 0; nt < 4; ++nt) {
                     if constexpr (NS == 2) {
@@ -586,7 +597,7 @@ __global__ __launch_bounds__(256) void bgemm_kernel(int Nout, int Kd, const __nv
         __syncthreads();
     }
 #pragma unroll
-    for (int mt = 0; mt < 2; ++mt)
+    for (int mt = 0; mt < MT; ++mt)
 #pragma unroll
         for (int h = 0; h < 2; ++h) {
             const int row = r0 + wm + mt * 16 + g + 8 * h;
@@ -603,17 +614,17 @@ __global__ __launch_bounds__(256) void bgemm_kernel(int Nout, int Kd, const __nv
                 }
         }
 }
-template <int NS, int NB>
+template <int NS, int NB, int BM>
 void bgemm_launch(dim3 grid, int Nout, int Kd, const __nv_bfloat16* Ah, const __nv_bfloat16* Al,
                   const __nv_bfloat16* Bh, const __nv_bfloat16* Bl, size_t bstride, const int* tx, int M, float* Cm,
                   int ldc, const float* alpha, float beta, cudaStream_t s) {
-    const size_t sm = (size_t) 2 * (NS * QBM + NB * QBN2) * TPAD * 2;
+    const size_t sm = (size_t) 2 * (NS * BM + NB * QBN2) * TPAD * 2;
     static bool attr = false;
     if (!attr) {
-        TCU(cudaFuncSetAttribute(bgemm_kernel<NS, NB>, cudaFuncAttributeMaxDynamicSharedMemorySize, (int) sm));
+        TCU(cudaFuncSetAttribute(bgemm_kernel<NS, NB, BM>, cudaFuncAttributeMaxDynamicSharedMemorySize, (int) sm));
         attr = true;
     }
-    bgemm_kernel<NS, NB><<<grid, 256, sm, s>>>(Nout, Kd, Ah, Al, Bh, Bl, bstride, tx, M, Cm, ldc, alpha, beta);
+    bgemm_kernel<NS, NB, BM><<<grid, 256, sm, s>>>(Nout, Kd, Ah, Al, Bh, Bl, bstride, tx, M, Cm, ldc, alpha, beta);
 }
 size_t qk_scratch_bytes() {
     static const size_t b = (getenv("IK2_TRAIN_QSCRATCH_MB") ? (size_t) std::atol(getenv("IK2_TRAIN_QSCRATCH_MB"))
@@ -663,11 +674,27 @@ bool qgemm_fast(const QMat& W, bool trans, const uint8_t* const* base, const std
         }
 #undef DQ
     };
+    // 128-row tiles (each weight tile read half as often) when the groups average 128 rows or more
+    static const int bm_env = getenv("IK2_TRAIN_QBM") ? std::atoi(getenv("IK2_TRAIN_QBM")) : 0;
+    int n_groups = 1;
+    if (!tiles.empty()) {
+        n_groups = 0;
+        for (size_t i = 0; i < tiles.size(); i += 3) n_groups += i == 0 || tiles[i] != tiles[i - 3];
+    }
+    const int BM = bm_env == 64 || bm_env == 128 ? bm_env : rows >= 128 * n_groups ? 128 : 64;
     auto gemm = [&](const int* tx, int nt) {
-        const dim3 grid((unsigned) (tx ? nt : (rows + QBM - 1) / QBM), (unsigned) (Nout / QBN2));
-        if (NS == 2 && NB == 2) bgemm_launch<2, 2>(grid, Nout, Kd, ah, al, bh, bl, mat, tx, rows, Cm, ldc, alpha, beta, s);
-        else if (NS == 2) bgemm_launch<2, 1>(grid, Nout, Kd, ah, al, bh, bl, mat, tx, rows, Cm, ldc, alpha, beta, s);
-        else bgemm_launch<1, 1>(grid, Nout, Kd, ah, al, bh, bl, mat, tx, rows, Cm, ldc, alpha, beta, s);
+        const dim3 grid((unsigned) (tx ? nt : (rows + BM - 1) / BM), (unsigned) (Nout / QBN2));
+#define BG(a, b, m) bgemm_launch<a, b, m>(grid, Nout, Kd, ah, al, bh, bl, mat, tx, rows, Cm, ldc, alpha, beta, s)
+        if (BM == 128) {
+            if (NS == 2 && NB == 2) BG(2, 2, 128);
+            else if (NS == 2) BG(2, 1, 128);
+            else BG(1, 1, 128);
+        } else {
+            if (NS == 2 && NB == 2) BG(2, 2, 64);
+            else if (NS == 2) BG(2, 1, 64);
+            else BG(1, 1, 64);
+        }
+#undef BG
     };
     if (tiles.empty()) {
         dequant(nullptr, 1);
@@ -685,7 +712,11 @@ bool qgemm_fast(const QMat& W, bool trans, const uint8_t* const* base, const std
                     if ((int) ids.size() == G) break;
                     ids.push_back(g);
                 }
-                tx.push_back((int) ids.size() - 1), tx.push_back(tiles[j + 1]), tx.push_back(tiles[j + 2]);
+                const int ix = (int) ids.size() - 1;
+                const size_t n = tx.size();
+                if (n && tx[n - 3] == ix && tx[n - 1] == tiles[j + 1] && tiles[j + 2] - tx[n - 2] <= BM)
+                    tx[n - 1] = tiles[j + 2];   // (the group's next 64 rows joined to its tile)
+                else tx.push_back(ix), tx.push_back(tiles[j + 1]), tx.push_back(tiles[j + 2]);
                 j += 3;
             }
             buf.assign(ids.begin(), ids.end());
@@ -1043,8 +1074,11 @@ struct ChunkRows {
     float qk_scale;
     const int* seg;   // (packed sequences: [T] the first token of each token's own sequence, else null)
 };
+// DR: d_rel known at compile time (0: cr.d_rel) - the same sums, unrolled, the dlogits sums in registers
+template <int DR>
 __global__ void attn_probs_kernel(ChunkRows cr, float* L, const float* r, const float* sink, const float* proj,
                                   float* psink) {
+    const int nrel = DR ? DR : cr.d_rel;
     const int i = blockIdx.x, j = i / cr.Tq, t = cr.t0 + i % cr.Tq, h = cr.g * cr.GQA + j;
     __shared__ float rr[32];
     if (threadIdx.x < cr.d_rel) rr[threadIdx.x] = r[((size_t) t * cr.H + h) * cr.d_rel + threadIdx.x];
@@ -1057,9 +1091,11 @@ __global__ void attn_probs_kernel(ChunkRows cr, float* L, const float* r, const 
         if (dist >= 0 && dist < cr.window && (!cr.seg || cr.k0 + c >= cr.seg[t])) {
             l = row[c] * cr.qk_scale;
             if (dist < cr.extent) {
-                const float* pr = proj + (size_t) dist * cr.d_rel;
+                const float* pr = proj + (size_t) dist * nrel;
                 float b = 0.0f;
-                for (int d = 0; d < cr.d_rel; ++d) b = fmaf(rr[d], pr[d], b);
+#pragma unroll
+                for (int d = 0; d < (DR ? DR : 32); ++d)
+                    if (DR || d < nrel) b = fmaf(rr[d], pr[d], b);
                 l += b;
             }
         }
@@ -1081,8 +1117,10 @@ __global__ void attn_probs_kernel(ChunkRows cr, float* L, const float* r, const 
     if (threadIdx.x == 0 && psink) psink[i] = es * inv;
 }
 // dP -> dL qk_scale in place; dsink, dr written
+template <int DR>
 __global__ void attn_dlogits_kernel(ChunkRows cr, const float* P, float* dP, const float* psink, const float* proj,
                                     float* dr, float* dsink) {
+    const int nrel = DR ? DR : cr.d_rel;
     const int i = blockIdx.x, j = i / cr.Tq, t = cr.t0 + i % cr.Tq, h = cr.g * cr.GQA + j;
     const float* pr = P + (size_t) i * cr.nk;
     float* dp = dP + (size_t) i * cr.nk;
@@ -1090,19 +1128,22 @@ __global__ void attn_dlogits_kernel(ChunkRows cr, const float* P, float* dP, con
     for (int c = threadIdx.x; c < cr.nk; c += blockDim.x) delta += pr[c] * dp[c];
     delta = block_sum(delta);
     float a[32];
-    for (int d = 0; d < cr.d_rel; ++d) a[d] = 0.0f;
+#pragma unroll
+    for (int d = 0; d < 32; ++d) a[d] = 0.0f;
     for (int c = threadIdx.x; c < cr.nk; c += blockDim.x) {
         const float dl = pr[c] * (dp[c] - delta);
         dp[c] = dl * cr.qk_scale;
         const int dist = t - (cr.k0 + c);
         if (dl != 0.0f && dist >= 0 && dist < cr.extent && dist < cr.window) {
-            const float* pj = proj + (size_t) dist * cr.d_rel;
-            for (int d = 0; d < cr.d_rel; ++d) a[d] = fmaf(dl, pj[d], a[d]);
+            const float* pj = proj + (size_t) dist * nrel;
+#pragma unroll
+            for (int d = 0; d < (DR ? DR : 32); ++d)
+                if (DR || d < nrel) a[d] = fmaf(dl, pj[d], a[d]);
         }
     }
     __shared__ float sh[32 * 32];
     __shared__ float red[32];
-    block_sums<32>(a, cr.d_rel, sh, red);
+    block_sums<32>(a, nrel, sh, red);
     if (threadIdx.x < cr.d_rel) dr[((size_t) t * cr.H + h) * cr.d_rel + threadIdx.x] = red[threadIdx.x];
     if (threadIdx.x == 0) dsink[(size_t) t * cr.H + h] = -psink[i] * delta;
 }
@@ -1503,6 +1544,14 @@ void loop_gate_bwd(const float* x, const float* m, const float* D, const float* 
     if (dm) rms_bwd(m, nullptr, g.d2, T, C, eps, dm, true, s);
 }
 
+#define ATTN_DR(K, n, st, ...)                                                       \
+    do {                                                                             \
+        if (cr.d_rel == 32) K<32><<<n, 256, 0, st>>>(__VA_ARGS__);                   \
+        else if (cr.d_rel == 16) K<16><<<n, 256, 0, st>>>(__VA_ARGS__);              \
+        else K<0><<<n, 256, 0, st>>>(__VA_ARGS__);                                   \
+    } while (0)
+#define ATTN_PROBS(n, st, ...) ATTN_DR(attn_probs_kernel, n, st, __VA_ARGS__)
+#define ATTN_DLOGITS(n, st, ...) ATTN_DR(attn_dlogits_kernel, n, st, __VA_ARGS__)
 size_t attn_scratch(const AttnShape& a, int q_chunk) {
     const int GQA = a.H / a.KV, Tq = std::min(q_chunk, a.T);
     const int nk = a.window >= a.T ? a.T : std::min(a.T, a.window + Tq - 1);
@@ -1531,7 +1580,7 @@ void attn_fwd(const AttnShape& a, const float* q, const float* k, const float* v
             const int h0 = g * GQA;   // (the group's heads, one batched call each: head j's q / o columns at j D)
             sgemm_batched(false, true, Tq, cr.nk, a.D, 1.0f, q + (size_t) t0 * HD + h0 * a.D, HD, a.D,
                           k + (size_t) cr.k0 * KD + g * a.D, KD, 0, 0.0f, L, cr.nk, (long long) Tq * cr.nk, GQA, s);
-            attn_probs_kernel<<<GQA * Tq, 256, 0, s>>>(cr, L, r, sink, proj, nullptr);
+            ATTN_PROBS(GQA * Tq, s, cr, L, r, sink, proj, nullptr);
             sgemm_batched(false, false, Tq, a.D, cr.nk, 1.0f, L, cr.nk, (long long) Tq * cr.nk,
                           v + (size_t) cr.k0 * KD + g * a.D, KD, 0, 0.0f, o + (size_t) t0 * HD + h0 * a.D, HD, a.D,
                           GQA, s);
@@ -1560,8 +1609,8 @@ void attn_bwd(const AttnShape& a, const float* q, const float* k, const float* v
                           P, cr.nk, LS, GQA, s);
             sgemm_batched(false, true, Tq, cr.nk, a.D, 1.0f, dout + (size_t) t0 * HD + h0 * a.D, HD, a.D, Vg, KD, 0,
                           0.0f, dP, cr.nk, LS, GQA, s);
-            attn_probs_kernel<<<GQA * Tq, 256, 0, s>>>(cr, P, r, sink, proj, ps);
-            attn_dlogits_kernel<<<GQA * Tq, 256, 0, s>>>(cr, P, dP, ps, proj, dr, dsink);
+            ATTN_PROBS(GQA * Tq, s, cr, P, r, sink, proj, ps);
+            ATTN_DLOGITS(GQA * Tq, s, cr, P, dP, ps, proj, dr, dsink);
             sgemm_batched(false, false, Tq, a.D, cr.nk, 1.0f, dP, cr.nk, LS, Kg, KD, 0, 0.0f,
                           dq + (size_t) t0 * HD + h0 * a.D, HD, a.D, GQA, s);
             // dk += sum_j dL_j^T q_j and dv += sum_j P_j^T dout_j: one GEMM each over the heads' rows stacked
