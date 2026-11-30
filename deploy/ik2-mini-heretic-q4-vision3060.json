@@ -1,0 +1,34 @@
+{
+  "exe": "build/maya-ik2",
+  "args": [
+    "--model",
+    "models/Inkling-2-Mini-heretic-attn-UD-Q4_K_XL.gguf",
+    "--max-context",
+    "245760",
+    "--draft",
+    "models/dspark-Inkling-2-Mini-Q8_0.gguf",
+    "--chunk",
+    "4096"
+  ],
+  "env": {
+    "IK2_KV": "fp8",
+    "IK2_DRAFT_CTX": "65536",
+    "IK2_SESSION_CACHE_GB": "24",
+    "IK2_PREFILL_I8": "1"
+  },
+  "tokenizer": "ik2/tokenizer",
+  "model_name": "inkling-2-mini",
+  "reasoning_effort": "high",
+  "thinking_budget": 4096,
+  "vision": {
+    "exe": "/vision/maya-vision",
+    "mmproj": "models/mmproj-Inkling-2-Mini-BF16.gguf",
+    "model": "/vision/tokenizer-model.gguf",
+    "gpu": true,
+    "kv_lend": true,
+    "resident": false,
+    "resident_device": "GPU-6f065d8a-f148-1c17-de7b-6810d4a7277e",
+    "resident_timeout_s": 30,
+    "resident_health_s": 30
+  }
+}
