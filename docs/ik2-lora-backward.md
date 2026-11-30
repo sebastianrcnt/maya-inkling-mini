@@ -190,7 +190,7 @@ The measured real-model numbers are in the run report: the `train step N: ... fw
 - **Stacking:** several adapters with scales are stacked into one low-rank pair per site (A rows stacked, B columns
   scaled), which is their sum exactly.
 - **Prefix keying:** the set's signature (adapter file hashes and scales) is mixed into every position's signature.
-  The held state, its snapshots, parked conversations and `IK2_SLOT_DIR` files are therefore keyed by adapter set.
+  The held state, its snapshots and the RAM session cache (`IK2_SESSION_CACHE_GB`) are therefore keyed by adapter set.
 
 ## Tests
 
@@ -202,7 +202,7 @@ The measured real-model numbers are in the run report: the `train step N: ... fw
   - 8 AdamW steps follow fp64 and the loss falls at every step.
 - `serve/test_lora_adapters.py`: the server's adapter API, offline.
 - `tests/ik2_train/test_lora_infer.py`: the real model (needs the GPU to itself).
-  - The no-adapter path is bit for bit equal to 877a925b.
+  - The no-adapter path is bit for bit equal to the production build (local/main), with its settings too.
   - B = 0 is bit for bit equal to base.
   - A trained adapter matches the Trainer's loss.
   - Stacked adapters equal their sum.

@@ -3053,8 +3053,8 @@ The server keeps what it loaded and loads it again into an engine it restarted. 
 sum exactly). A scale of 0 leaves that adapter out; an unknown name is a 400. The engine line carries
 `adapters=qa:0.5,style:1.0` (sorted by name); without the field, nothing.
 
-**The prefix cache.** The adapter set is part of every cached position's key (the held state, its snapshots, the parked
-conversations and `IK2_SLOT_DIR`'s files): a prompt read under one set is never reused under another set or none, and
+**The prefix cache.** The adapter set is part of every cached position's key (the held state, its snapshots and the RAM
+session cache, `IK2_SESSION_CACHE_GB`): a prompt read under one set is never reused under another set or none, and
 the base model's cache is untouched by adapter requests. The key includes each file's hash, so an adapter loaded
 again from a changed file does not take its old prefixes.
 
