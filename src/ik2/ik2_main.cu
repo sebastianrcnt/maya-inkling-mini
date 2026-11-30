@@ -42,6 +42,10 @@
 #include <cublas_v2.h>
 #include <cuda_fp16.h>
 #include <cuda_runtime.h>
+#if !defined(MAYA_USE_HIP) && !defined(__HIP_PLATFORM_AMD__) && !defined(__HIPCC__)
+#include <cuda.h>
+#define IK2_VMM 1
+#endif
 #include <fcntl.h>
 
 #ifdef _WIN32
@@ -400,6 +404,148 @@ T* dalloc(size_t n) {
     T* p = nullptr;
     CU(cudaMalloc(&p, std::max<size_t>(1, n) * sizeof(T)));
     return p;
+}
+
+// ---- on-demand vision (serve VLEND / VRECLAIM): the full layers' K / V are mapped through CUDA's virtual memory
+// API in two pieces, a head and a tail.  VLEND copies every tail to pinned host memory and releases its physical
+// pages, so the image encoder (a separate process) can start in that memory; VRECLAIM maps new pages at the same
+// addresses and copies the rows back.  The addresses never change, so the captured CUDA graphs stay valid, and the
+// cache's contents are kept whatever the conversation's length.  Asked for by the server through
+// MAYA_GLM_VISION_LEND_MB (one GPU, --parallel 1, no managed KV).  IK2_VISION_LEND=0: off.
+size_t g_lend_tail = 0;   // bytes each full-layer K / V buffer lends (0: off)
+#ifdef IK2_VMM
+struct LendBuf {
+    char* base = nullptr;
+    size_t head = 0;
+    CUmemGenericAllocationHandle tail_h = 0;
+    bool mapped = true;
+};
+std::vector<LendBuf> g_lend_bufs;
+uint8_t* g_lend_host = nullptr;
+size_t g_lend_gran = 0;
+bool g_lent = false;
+struct VmmFns {
+    decltype(&cuMemGetAllocationGranularity) gran = nullptr;
+    decltype(&cuMemAddressReserve) reserve = nullptr;
+    decltype(&cuMemCreate) create = nullptr;
+    decltype(&cuMemMap) map = nullptr;
+    decltype(&cuMemSetAccess) access = nullptr;
+    decltype(&cuMemUnmap) unmap = nullptr;
+    decltype(&cuMemRelease) release = nullptr;
+} g_vmm;
+bool vmm_load() {
+    if (g_vmm.release) return true;
+    auto get = [](const char* n, void** f) {
+        cudaDriverEntryPointQueryResult q{};
+        return cudaGetDriverEntryPoint(n, f, cudaEnableDefault, &q) == cudaSuccess && q == cudaDriverEntryPointSuccess && *f;
+    };
+    return get("cuMemGetAllocationGranularity", (void**) &g_vmm.gran) && get("cuMemAddressReserve", (void**) &g_vmm.reserve) &&
+           get("cuMemCreate", (void**) &g_vmm.create) && get("cuMemMap", (void**) &g_vmm.map) &&
+           get("cuMemSetAccess", (void**) &g_vmm.access) && get("cuMemUnmap", (void**) &g_vmm.unmap) &&
+           get("cuMemRelease", (void**) &g_vmm.release);
+}
+CUmemAllocationProp vmm_prop() {
+    int dev = 0;
+    CU(cudaGetDevice(&dev));
+    CUmemAllocationProp pr{};
+    pr.type = CU_MEM_ALLOCATION_TYPE_PINNED;
+    pr.location.type = CU_MEM_LOCATION_TYPE_DEVICE;
+    pr.location.id = dev;
+    return pr;
+}
+bool vmm_map(char* at, size_t n, CUmemGenericAllocationHandle* h_out) {
+    CUmemAllocationProp pr = vmm_prop();
+    CUmemGenericAllocationHandle h = 0;
+    if (g_vmm.create(&h, n, &pr, 0) != CUDA_SUCCESS) return false;
+    if (g_vmm.map((CUdeviceptr) at, n, 0, h, 0) != CUDA_SUCCESS) {
+        g_vmm.release(h);
+        return false;
+    }
+    CUmemAccessDesc ad{};
+    ad.location = pr.location;
+    ad.flags = CU_MEM_ACCESS_FLAGS_PROT_READWRITE;
+    if (g_vmm.access((CUdeviceptr) at, n, &ad, 1) != CUDA_SUCCESS) {
+        g_vmm.unmap((CUdeviceptr) at, n);
+        g_vmm.release(h);
+        return false;
+    }
+    *h_out = h;
+    return true;
+}
+// a full layer's K or V of n bytes, its last g_lend_tail bytes lendable
+void* kv_lend_alloc(size_t n) {
+    const size_t total = (n + g_lend_gran - 1) / g_lend_gran * g_lend_gran;
+    LendBuf b;
+    b.head = total - g_lend_tail;
+    CUdeviceptr va = 0;
+    if (g_vmm.reserve(&va, total, g_lend_gran, 0, 0) != CUDA_SUCCESS) die("VLEND: cannot reserve the KV's addresses");
+    b.base = (char*) va;
+    CUmemGenericAllocationHandle hh = 0;
+    if (b.head && !vmm_map(b.base, b.head, &hh)) die("VLEND: cannot map the KV's head");
+    if (b.head && g_vmm.release(hh) != CUDA_SUCCESS) die("VLEND: cannot release the head handle");
+    if (!vmm_map(b.base + b.head, g_lend_tail, &b.tail_h)) die("VLEND: cannot map the KV's tail");
+    g_lend_bufs.push_back(b);
+    return b.base;
+}
+bool vision_lend(size_t& lent, std::string& err) {
+    lent = 0;
+    if (g_lend_bufs.empty()) { err = "this engine was started without vision lending"; return false; }
+    if (g_lent) { err = "the engine has not reclaimed its KV cache"; return false; }
+    const size_t all = g_lend_tail * g_lend_bufs.size();
+    if (!g_lend_host && cudaHostAlloc((void**) &g_lend_host, all, cudaHostAllocDefault) != cudaSuccess) {
+        g_lend_host = nullptr;
+        err = "no pinned host memory for the lent rows";
+        return false;
+    }
+    CU(cudaDeviceSynchronize());
+    for (size_t i = 0; i < g_lend_bufs.size(); ++i)
+        CU(cudaMemcpyAsync(g_lend_host + i * g_lend_tail, g_lend_bufs[i].base + g_lend_bufs[i].head, g_lend_tail,
+                           cudaMemcpyDeviceToHost, 0));
+    CU(cudaDeviceSynchronize());
+    for (auto& b : g_lend_bufs) {
+        if (g_vmm.unmap((CUdeviceptr) (b.base + b.head), g_lend_tail) != CUDA_SUCCESS || g_vmm.release(b.tail_h) != CUDA_SUCCESS)
+            die("VLEND: cannot release the KV's tail");
+        b.mapped = false;
+    }
+    g_lent = true;
+    lent = all;
+    return true;
+}
+bool vision_reclaim(std::string& err) {
+    if (!g_lent) return true;
+    for (auto& b : g_lend_bufs) {
+        if (b.mapped) continue;
+        if (!vmm_map(b.base + b.head, g_lend_tail, &b.tail_h)) {
+            err = "the encoder's memory is not free yet";
+            return false;
+        }
+        b.mapped = true;
+    }
+    for (size_t i = 0; i < g_lend_bufs.size(); ++i)
+        CU(cudaMemcpyAsync(g_lend_bufs[i].base + g_lend_bufs[i].head, g_lend_host + i * g_lend_tail, g_lend_tail,
+                           cudaMemcpyHostToDevice, 0));
+    CU(cudaDeviceSynchronize());
+    g_lent = false;
+    return true;
+}
+#else
+bool vision_lend(size_t& lent, std::string& err) { lent = 0; err = "vision lending needs CUDA"; return false; }
+bool vision_reclaim(std::string&) { return true; }
+#endif
+size_t vision_lend_bytes() {
+#ifdef IK2_VMM
+    return g_lend_tail * g_lend_bufs.size();
+#else
+    return 0;
+#endif
+}
+
+template <class T>
+T* kv_alloc(size_t n, bool sliding) {
+#ifdef IK2_VMM
+    if (!sliding && g_lend_tail) return static_cast<T*>(kv_lend_alloc(n * sizeof(T)));
+#endif
+    return dalloc<T>(n);
 }
 
 // Y [T][N] (ldy) = X [T][K] FP16 . W [N][K]^T FP16, F32 sums
@@ -8041,6 +8187,26 @@ int main(int argc, char** argv) {
         if (c.n_pass == 1 || v < c.core0) Vi.l = v;
         else if (v < c.core0 + c.n_pass * n_core) Vi.l = c.core0 + (v - c.core0) % n_core, Vi.pass = (v - c.core0) / n_core;
         else Vi.l = v - (c.n_pass - 1) * n_core;
+    }
+#ifdef IK2_VMM
+    const char* vision_mb = getenv("MAYA_GLM_VISION_LEND_MB");
+    const char* vision_enabled = getenv("IK2_VISION_LEND");
+    if (serve_maya && vision_mb && (!vision_enabled || std::atoi(vision_enabled)) && n_gpu == 1 &&
+        g_fast_want && g_par == 1 && !g_kv_streaming && g_kv_swing < 0 && vmm_load()) {
+        const size_t want = (size_t) std::max(0, std::atoi(vision_mb)) << 20;
+        const size_t n_bufs = 2 * std::count_if(M.V.begin(), M.V.end(),
+                                                [&](const Visit& vi) { return !M.L[vi.l].sliding; });
+        CUmemAllocationProp prop = vmm_prop();
+        if (want && n_bufs && g_vmm.gran(&g_lend_gran, &prop, CU_MEM_ALLOC_GRANULARITY_MINIMUM) == CUDA_SUCCESS) {
+            const size_t per = (want + n_bufs - 1) / n_bufs;
+            const size_t tail = (per + g_lend_gran - 1) / g_lend_gran * g_lend_gran;
+            const size_t bytes = (size_t) ctx * KD * (g_kv_fp8 ? 1 : 2);
+            if (tail + g_lend_gran <= bytes) g_lend_tail = tail;
+        }
+    }
+#endif
+    for (int v = 0; v < c.n_visit; ++v) {
+        Visit& Vi = M.V[v];
         const Layer& Ly = M.L[Vi.l];
         use_dev(Ly.dev);
         Vi.kv_cap = Ly.sliding ? std::min(ctx, c.window + std::max(chunk, ik2::draft::kBlock)) : ctx;
@@ -8075,11 +8241,11 @@ int main(int argc, char** argv) {
                 }
             }
         } else if (g_kv_fp8) {
-            Vi.kc8 = dalloc<uint8_t>((size_t) Vi.kv_cap * KD);
-            Vi.vc8 = dalloc<uint8_t>((size_t) Vi.kv_cap * KD);
+            Vi.kc8 = kv_alloc<uint8_t>((size_t) Vi.kv_cap * KD, Ly.sliding);
+            Vi.vc8 = kv_alloc<uint8_t>((size_t) Vi.kv_cap * KD, Ly.sliding);
         } else {
-            Vi.kc = dalloc<uint16_t>((size_t) Vi.kv_cap * KD);
-            Vi.vc = dalloc<uint16_t>((size_t) Vi.kv_cap * KD);
+            Vi.kc = kv_alloc<uint16_t>((size_t) Vi.kv_cap * KD, Ly.sliding);
+            Vi.vc = kv_alloc<uint16_t>((size_t) Vi.kv_cap * KD, Ly.sliding);
         }
         if (g_depth > 0 && !Vi.kv_host) {   // (IK2_DEPTH tests: the positions before the prompt read as zeros)
             const size_t b = (size_t) Vi.kv_cap * KD * (g_kv_fp8 ? 1 : 2);
@@ -9542,11 +9708,11 @@ int main(int argc, char** argv) {
             const char* wd = getenv("IK2_WATCHDOG_S");
             // (starts=1: GEN's starts= is read - the server's required tool call, Service.prepare)
             std::printf("INFO engine=ik2 engine_kind=ik2 model=Inkling-2 kv=%s ctx=%d gpus=%d dspark=%d lookup=%d "
-                        "drafting=%s experts=%d parallel=%d watchdog_s=%d path=%s starts=1 think=1\n",
+                        "drafting=%s experts=%d parallel=%d watchdog_s=%d path=%s starts=1 think=1 vision_lend=%zu\n",
                         g_kv_fp8 ? "fp8" : "f16", ctx,
                         g_two.on ? 2 : n_gpu, sp && drafter ? 1 : 0, sp && g_lookup ? 1 : 0, drafting.c_str(),
                         c.n_layer * c.E, g_par, wd && *wd ? std::max(0, std::atoi(wd)) : 600,
-                        g_fast ? "resident" : g_off ? "offload" : "cache");
+                        g_fast ? "resident" : g_off ? "offload" : "cache", vision_lend_bytes());
             // what fills each GPU (the Monitor's map): the dense weights, the experts' pool, the K / V cache
             // (two GPUs, the split: GPU 1 holds only its experts - g_two's own bytes)
             for (int d = 0; d < (g_two.on ? 2 : n_gpu); ++d) {
@@ -10080,6 +10246,16 @@ int main(int argc, char** argv) {
                 pop_dump();
                 break;
             }
+            if (cmd == "VLEND" || cmd == "VRECLAIM") {
+                std::string err;
+                size_t lent = 0;
+                if (cmd == "VLEND" ? vision_lend(lent, err) : vision_reclaim(err)) {
+                    if (cmd == "VLEND") std::printf("VLENT %zu\n", lent);
+                    else std::printf("VRECLAIMED\n");
+                } else std::printf("ERR %s\n", err.c_str());
+                std::fflush(stdout);
+                continue;
+            }
             // GENI: GEN with the request's pictures - "GENI <max_new> [key=value ...] <pictures file> <ids>", the file
             // the image encoder's rows (SVE1 records back to back), one row an image token of the ids in order
             const bool geni = cmd == "GENI";
@@ -10090,6 +10266,13 @@ int main(int argc, char** argv) {
                 }
                 continue;
             }
+#ifdef IK2_VMM
+            if (g_lent) {
+                std::printf("ERR the engine has not reclaimed its KV cache\nDONE 0 0 0 0 cancel 0 0 0 0 0\n");
+                std::fflush(stdout);
+                continue;
+            }
+#endif
             std::vector<int> stops;
             Starts starts;   // (GEN's starts=: the answer's opening, one of these sequences)
             ThinkCut tc;     // (GEN's think_*: the thinking budget, closed in the decode)

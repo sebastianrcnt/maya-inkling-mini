@@ -2471,10 +2471,8 @@ def amd_gpu_free_bytes(gpu: int, sysfs: str | None = None, meminfo: str = "/proc
 
 def vision_plan(cfg: dict, env: dict, cache_file: Path):
     """(vision config, the encoder's environment, on demand?, footprint, the ENGINE's environment) for a config with
-    pictures.  The one place the engine's environment gets its picture-related keys (the GLM engine's lend size; the
-    server and the bench both start the engine from it).  maya-ik2 lends no memory and plans none for pictures: its
-    start - context, cache, drafter - is the same with pictures on or off; the encoder takes what is free when a
-    picture arrives, else the CPU."""
+    pictures. The server and bench use the measured encoder footprint to size engine lending. Inkling 2 opts in
+    with vision.kv_lend. Otherwise it uses available VRAM when a picture arrives and falls back to the CPU."""
     vcfg = cfg.get("vision") or None
     venv = dict(env)
     if vcfg and vcfg.get("gpu") and gpu_list(cfg) and cfg.get("backend") not in ("hip", "metal"):
@@ -2490,7 +2488,7 @@ def vision_plan(cfg: dict, env: dict, cache_file: Path):
             vcfg, on_demand = dict(vcfg, gpu=False), False
         else:
             vcfg = dict(vcfg, max_tokens=fp[0])
-            if models.family(cfg) != "ik2":
+            if models.family(cfg) != "ik2" or vcfg.get("kv_lend"):
                 engine_env = dict(env, MAYA_GLM_VISION_LEND_MB=str((fp[1] >> 20) + 1))
     return vcfg, venv, bool(on_demand), fp, engine_env
 
@@ -4296,7 +4294,16 @@ class Service:
                 noted = messages + [{"role": "user", "content": loop_guard.blocked_note(blocked)}]
             messages = self._collapse(messages) + noted[len(messages):]
         given, force = kwargs, kwargs.get("_force_tool")
-        kwargs = {k: v for k, v in kwargs.items() if k != "_force_tool"}
+        none_tools = kwargs.get("_none_tools")
+        kwargs = {k: v for k, v in kwargs.items() if k not in ("_force_tool", "_none_tools")}
+        prompt_tools, no_call = tools, None
+        if none_tools and not tools and force is None and getattr(self.template, "inkling", False):
+            # Keep the tool definitions in Inkling's prompt head so that compaction can reuse its KV prefix.
+            # The response still has no tools, including when the thinking budget closes it.
+            call = self.tok.encode("<|content_invoke_tool_json|>", parse_special=True)
+            text = self.tok.encode("<|content_text|>", parse_special=True)
+            if len(call) == len(text) == 1:
+                prompt_tools, no_call = none_tools, (call[0], text[0])
         if force is not None and tools:
             kwargs["enable_thinking"] = False
         own_level = kwargs.get("reasoning_effort")  # (the request's own level, before the run config's below)
@@ -4348,9 +4355,11 @@ class Service:
             keep = self._keep_suffix(tools, kwargs)
             if keep is not None:                     # (+ what the model said before: stops_short's `seen`)
                 given["_blocked"] = {**(given["_blocked"] or {}), "_keep": keep + (loop_guard.said_before(asked),)}
+        if no_call is not None:
+            given["_blocked"] = {**(given["_blocked"] or {}), "_no_call": no_call}
         if getattr(self.template, "hy4", False) and getattr(self, "vision", None) is None:
             messages = hy4_tool_pictures_noted(messages)   # (a tool result's picture: a text note, not a 400)
-        ids = self._as_written(self.render_ids(messages, tools, kwargs, prefill))   # (Qwen3.x: the model's own ids)
+        ids = self._as_written(self.render_ids(messages, prompt_tools, kwargs, prefill))   # (Qwen3.x: the model's own ids)
         self.embeddings.path = None
         media = media_of(messages)
         if media and self.text_only() and getattr(self.template, "glm_dsa", False) and \
@@ -4523,9 +4532,12 @@ class Service:
         level included), for measuring its prompt without running it."""
         messages, tools, kw = openai_to_messages(req, deepseek=getattr(self.template, "deepseek", False), glm_dsa=getattr(self.template, "glm_dsa", False))
         kw = {k: v for k, v in kw.items() if k != "_force_tool"}
+        none_tools = kw.pop("_none_tools", None)
         if req.get("strata_mcp") is True and self.mcp is not None:
             own = {t.get("name") for t in tools or []}
             tools = (tools or []) + self.mcp.template_tools(exclude=own) or None
+        if not tools and getattr(self.template, "inkling", False):
+            tools = none_tools
         if self.default_effort and "reasoning_effort" not in kw and "enable_thinking" not in kw:
             kw = {**kw, **(deepseek_effort_kwargs(self.default_effort) if getattr(self.template, "deepseek", False)
                                   else effort_kwargs(self.default_effort))}
@@ -4960,6 +4972,7 @@ class Service:
         soft, think_end = (sampling or {}).get("_think_soft"), (sampling or {}).get("_think_end")
         soft_text = self._guard_piece() if isinstance(soft, int) and isinstance(think_end, int) else None
         tail_text = ""
+        no_call = ((sampling or {}).get("_blocked") or {}).get("_no_call")
         while True:
             last0 = getattr(self.engine, "last", None)
             if produced and starts0:   # (a later call - a fair slice, a restart - goes on after the opening)
@@ -4969,8 +4982,12 @@ class Service:
                 self.engine.generate(cur, n_call, smp_call, cancel)
             slice_s, t0, cut, pausing, claimed = fair_slice_seconds(), None, False, False, False
             act, got, closed = None, 0, False           # the loop guard's action; this call's tokens; a soft close
+            swapped = False
             try:
                 for t in gen:
+                    if no_call is not None and t == no_call[0]:
+                        swapped = True
+                        break                           # stop before the parser can stream any part of a call
                     if t is not None and t in self.stop_ids:   # (the caller may stop reading right at it)
                         self._note_written(ids, produced + [t], emb)   # (Qwen3.x: the next history in these ids)
                     if guard is None:
@@ -5011,7 +5028,7 @@ class Service:
                         else:
                             cut = True
                             break
-                if pausing:
+                if pausing and not swapped:
                     done = getattr(self.engine, "last", None)
                     cut = len(produced) < max_new and (done is last0 or (done or {}).get("finish") == "cancel")
             finally:
@@ -5021,6 +5038,18 @@ class Service:
                 fresh = getattr(self.engine, "last", None)
                 if fresh is not None and fresh is not last0:
                     segments.append(fresh)
+            if swapped:
+                while guard is not None and sent < len(produced):
+                    sent += 1
+                    yield produced[sent - 1]
+                produced.append(no_call[1])              # continue with a text segment in place of the call
+                sent = len(produced)
+                yield no_call[1]
+                if cancel.is_set() or self.stopping or len(produced) >= max_new:
+                    break
+                cur, left = list(ids) + produced, max_new - len(produced)
+                smp = self._resumed_sampling(sampling, produced)
+                continue
             if closed:                                  # the budget, at a sentence's or line's end: the thinking ends
                 later = len(produced) - soft
                 canon = self._closed_as_rendered(ids, produced, think_end)
@@ -5133,6 +5162,7 @@ class Service:
         # it takes (only max_tokens ends it, as any answer)
         blocked = dict((sampling or {}).get("_blocked") or {})
         keep = blocked.pop("_keep", None)           # (ids, thinks, seen): the answer may not end the turn short
+        blocked.pop("_no_call", None)               # _sliced handles this before the parser sees a call
         think_resume = (sampling or {}).get("_think_resume")   # (ids, thinks): a quoted marker inside the thinking
         think_restarts = 0                          # times the thinking was resumed in this answer
         said = []                                   # this engine call's text for the user (stops_short)
@@ -8435,9 +8465,8 @@ def main() -> int:
                 print(f"[maya] images: the vision encoder starts when a picture arrives, in {lent / 2**30:.2f} GB "
                       "the model lends it", flush=True)
             elif models.family(cfg) == "ik2":
-                # Inkling 2 (maya-ik2 lends no memory, and its plan keeps none for pictures): the encoder starts when
-                # a picture arrives - on the GPU when its free memory then holds what the encoder measured, else on
-                # the CPU - and ends once the request's pictures are read
+                # Inkling 2 without KV lending keeps no VRAM for pictures. Use the GPU if the measured footprint
+                # fits, otherwise use the CPU. Stop the encoder once the request's pictures are read.
                 need, gi = fp[1], (gpu_list(cfg) or [0])[0]
                 free_of = amd_gpu_free_bytes if cfg.get("backend") == "hip" else gpu_free_bytes   # (AMD: sysfs)
                 vision = Vision(vcfg, log=vlog, env=venv, start=False)

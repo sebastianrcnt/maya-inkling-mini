@@ -305,6 +305,14 @@ class Serving(unittest.TestCase):
         self.assertEqual(got["calls"], [("get_weather", {"city": "Paris", "days": 2})])
         self.assertEqual(got["reasoning"], "Look it up.")
 
+    def test_disabling_tools_keeps_inkling_prompt_prefix(self):
+        svc, eng, _ = service(MODEL + TEXT + "Hello." + END)
+        req = {"messages": ASK, "tools": TOOLS}
+        answer(svc, req)
+        answer(svc, {**req, "tool_choice": "none"})
+        self.assertEqual(eng.prompts[0], eng.prompts[1])
+        self.assertEqual(svc.tokenize({**req, "tool_choice": "none"})["tokens"], eng.prompts[1])
+
     def test_required_call_opens_in_its_own_form(self):
         svc, eng, tok = service('{"name":"get_weather","args":{"city":"Rome"}}' + END)
         got = answer(svc, {"messages": ASK, "tools": TOOLS,
@@ -434,6 +442,21 @@ class Http(unittest.TestCase):
         out = self.check("/v1/responses", {"model": "x", "input": "Weather in Paris?", "tool_choice": "required",
                                            "tools": [{"type": "function", **TOOLS[0]["function"]}]})
         self.assertEqual([o["name"] for o in out["output"] if o["type"] == "function_call"], ["get_weather"])
+
+    def test_disabling_tools_blocks_streamed_calls(self):
+        self.eng.scripts = (MODEL + THINK + "Checking." + END + call("get_weather", {"city": "Rome"}),
+                            "No lookup needed." + END)
+        req = urllib.request.Request(self.base + "/v1/chat/completions", data=json.dumps({
+            "model": "x", "messages": ASK, "tools": TOOLS, "tool_choice": "none", "stream": True,
+        }).encode(), headers={"Content-Type": "application/json"})
+        with urllib.request.urlopen(req, timeout=10) as response:
+            chunks = [json.loads(line[6:]) for line in response
+                      if line.startswith(b"data: ") and line.strip() != b"data: [DONE]"]
+        deltas = [choice["delta"] for chunk in chunks for choice in chunk.get("choices", [])]
+        self.assertFalse(any(delta.get("tool_calls") for delta in deltas))
+        self.assertEqual("".join(delta.get("content") or "" for delta in deltas), "No lookup needed.")
+        self.assertEqual(len(self.eng.prompts), 2)
+        self.assertTrue(self.tok.decode(self.eng.prompts[-1]).endswith(TEXT))
 
 if __name__ == "__main__":
     unittest.main()
