@@ -60,6 +60,7 @@ ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "tools"))
 sys.path.insert(0, str(ROOT))   # run as a script (run-<model>.bat) as well as a module
 from serve import ds4_vision, gpu_map, hy4_vision, ling_vision, loop_guard, mm3_vision, model_api, model_pull, models, savings  # noqa: E402
+from serve import vision_resident  # noqa: E402
 from serve import attach, mixed_gpus  # noqa: E402
 from serve import glm_link  # noqa: E402  GLM on an AMD APU + an NVIDIA card ("mixed_gpus")
 
@@ -2556,6 +2557,20 @@ trained_context = models.trained_context            # (the context a model was t
 trained_context_ds4 = models.trained_context_ds4
 
 
+def pinned_gpu_index() -> int:
+    """nvidia-smi's index of the one card CUDA_VISIBLE_DEVICES names by UUID (a container that sees a second card for
+    the resident vision encoder, with the engine pinned to its own), else 0."""
+    dev = os.environ.get("CUDA_VISIBLE_DEVICES", "")
+    if not dev.startswith("GPU-") or "," in dev:
+        return 0
+    out = vision_resident.nvidia_smi(["--query-gpu=index,uuid", "--format=csv,noheader"]) or ""
+    for line in out.splitlines():
+        parts = [x.strip() for x in line.split(",")]
+        if len(parts) == 2 and parts[1] == dev and parts[0].isdigit():
+            return int(parts[0])
+    return 0
+
+
 def gpu_list(cfg: dict) -> list[int]:
     """The config's "gpu": one card (2), or several for a layer split ([0, 2] or "0,2"), numbered as nvidia-smi
     numbers them; [] when it names none."""
@@ -3677,6 +3692,31 @@ class Service:
             req["_level_shared"] = True     # (GLM-5.3: the shared level is not the request's own ask - asked_max)
         return req
 
+    @staticmethod
+    def _encode_media(v, media, cancel):
+        """The request's pictures (and videos) through encoder `v` into one embeddings file -> ([(kind, (file,
+        tokens))], that file).  The caller holds what keeps `v`'s cache entries (active() or its lock) until the
+        bytes are copied here."""
+        enc = []
+        combined = v.dir / f"req-{uuid.uuid4().hex[:12]}.sve"
+        try:
+            with open(combined, "wb") as target:
+                for kind, src in media:
+                    if cancel is not None and cancel.is_set():
+                        raise ValueError("image preparation was cancelled")
+                    item = v.encode(src) if kind == "image" else v.encode_video(src)
+                    enc.append((kind, item))
+                    # Own the bytes before the next encode can evict this cache entry.
+                    with open(item[0], "rb") as source:
+                        shutil.copyfileobj(source, target)
+        except OSError as e:
+            combined.unlink(missing_ok=True)
+            raise BadBody(503, "vision embeddings could not be prepared. Retry the request.") from e
+        except BaseException:
+            combined.unlink(missing_ok=True)
+            raise
+        return enc, combined
+
     def close_for_restart(self):
         """Before the server ends for an update: the engine, the pictures encoder and the MCP servers stop first."""
         for part in (self.response_jobs, self.engine, self.vision, self.mcp):
@@ -4429,6 +4469,8 @@ class Service:
         live["prompt_reused"] = progress[2] if s.get("busy") and progress and len(progress) > 2 else None
         engine = {"model": self.model, "model_label": self.model_label, "max_context": self.engine.max_context,
                   "images": self.vision is not None,
+                  **({"vision_resident": self.vision.status()}
+                     if isinstance(self.vision, vision_resident.RoutedVision) else {}),
                   **dict(getattr(self.engine, "info", {}) or {}), "maya_version": MAYA_VERSION,
                   "trained_context": self.trained_context,
                   **({"dspark": self.dspark} if self.dspark is not None else {})}
@@ -4792,38 +4834,41 @@ class Service:
                 # every frame is an independent image: the image's own begin / end markers around its pads
                 iend = self.tok.encode("<|end_of_image|>" if glm else "<|vision_end|>", parse_special=True)[0]
             frame = (start, pad, iend)
-            # Encode only while the engine is idle: the engine and the image encoder (a separate process) must not
-            # run on the GPU at the same time - an encode during a running request left that request stuck at
-            # "reading the prompt" with CPU and GPU busy, for good (reproduced).  So encoding takes its turn in the
-            # same FIFO as the requests.
-            with self._turn([False, False], cancel, units=None):
-                if cancel is not None and cancel.is_set():
-                    raise ValueError("image preparation was cancelled")
-                self.ensure_engine()                     # (the encoder borrows the engine's memory: it must run)
-                self.engine_for("has pictures")          # (two GPUs: pictures are read on the AMD GPU alone)
-                with self.vision.active():
-                    enc = []
-                    combined = self.vision.dir / f"req-{uuid.uuid4().hex[:12]}.sve"
-                    try:
-                        with open(combined, "wb") as target:
-                            for kind, src in media:
-                                if cancel is not None and cancel.is_set():
-                                    raise ValueError("image preparation was cancelled")
-                                item = self.vision.encode(src) if kind == "image" else self.vision.encode_video(src)
-                                enc.append((kind, item))
-                                # Own the bytes before the next encode can evict this cache entry. active()
-                                # holds the encoder lock, so another preparation cannot evict it mid-copy.
-                                with open(item[0], "rb") as source:
-                                    shutil.copyfileobj(source, target)
-                    except OSError as e:
-                        combined.unlink(missing_ok=True)
-                        raise BadBody(503, "vision embeddings could not be prepared. Retry the request.") from e
-                    except BaseException:
-                        combined.unlink(missing_ok=True)
-                        raise
-                if cancel is not None and cancel.is_set():
-                    combined.unlink(missing_ok=True)
-                    raise ValueError("image preparation was cancelled")
+            # A resident encoder on a card of its own (vision.resident_device, serve/vision_resident.py) reads the
+            # pictures outside the FIFO: it shares no GPU with the engine and borrows none of its memory.  If it is
+            # down, or fails during this request, all of the request's pictures are read again as below.
+            routed = self.vision if isinstance(self.vision, vision_resident.RoutedVision) else None
+            enc = combined = None
+            t_read, how = time.monotonic(), "resident on " + routed.device if routed is not None else ""
+            if routed is not None and routed.healthy() and all(kind == "image" for kind, _ in media):
+                try:
+                    with routed.lock:        # (held while the request's files are copied: no eviction mid-copy)
+                        enc, combined = self._encode_media(routed, media, cancel)
+                except vision_resident.WorkerDown as e:
+                    print(f"[maya] images: the resident encoder failed on this request ({e}) - read again through "
+                          "the model's lent memory", flush=True)
+                    enc = combined = None
+            if enc is None:
+                local = routed.fallback if routed is not None else self.vision
+                how = "lent memory" if getattr(local, "lend", None) is not None else "local"
+                if routed is not None:
+                    routed.counts["fallback"] += 1
+                # Encode only while the engine is idle: the engine and the image encoder (a separate process) must
+                # not run on the GPU at the same time - an encode during a running request left that request stuck
+                # at "reading the prompt" with CPU and GPU busy, for good (reproduced).  So encoding takes its turn
+                # in the same FIFO as the requests.
+                with self._turn([False, False], cancel, units=None):
+                    if cancel is not None and cancel.is_set():
+                        raise ValueError("image preparation was cancelled")
+                    self.ensure_engine()                     # (the encoder borrows the engine's memory: it must run)
+                    self.engine_for("has pictures")          # (two GPUs: pictures are read on the AMD GPU alone)
+                    with local.active():
+                        enc, combined = self._encode_media(local, media, cancel)
+            if cancel is not None and cancel.is_set():
+                combined.unlink(missing_ok=True)
+                raise ValueError("image preparation was cancelled")
+            print(f"[maya] images: {len(media)} picture(s) read in {(time.monotonic() - t_read) * 1000:.0f} ms "
+                  f"({how})", flush=True)
             literal = self.tok.encode(image_pad, parse_special=False)
             encoded = [e for kind, e in enc if kind == "image"]
             # one <|image_pad|> per image -> one per image token.  Only the markers the template writes for an image
@@ -7433,6 +7478,8 @@ def make_handler(svc: Service):
                                  "max_text_file": text_file_limit(svc.engine.max_context),
                                  "model_label": svc.model_label,   # (the model first: "GLM-5.3-Flash · Maya-S24")
                                  "images": svc.vision is not None, "api_key": bool(svc.api_key), "defaults": rec,
+                                 **({"vision_resident": svc.vision.status()}
+                                    if isinstance(svc.vision, vision_resident.RoutedVision) else {}),
                                  # videos: the llama.cpp encoder's (as /v1/models' input_modalities); DeepSeek's and
                                  # MiniMax's engine-run towers read pictures only
                                  "videos": isinstance(svc.vision, Vision),
@@ -8858,6 +8905,14 @@ def main() -> int:
                 print("[maya] images: the model cannot lend the vision encoder its GPU memory here - the encoder "
                       "runs on the CPU", flush=True)
                 vision = Vision(dict(vcfg, gpu=False), log=vlog, env=venv)
+        resident_dev = (vcfg or {}).get("resident_device") if isinstance(vision, Vision) else None
+        if resident_dev and os.environ.get("MAYA_VISION_RESIDENT", "1") != "0":
+            # the encoder kept on a card of its own; the encoder above is its fallback (serve/vision_resident.py)
+            vision = vision_resident.RoutedVision(vision, resident_dev, env=venv, log=vlog,
+                                                  timeout_s=float(vcfg.get("resident_timeout_s") or 30),
+                                                  health_s=float(vcfg.get("resident_health_s") or 30))
+            print(f"[maya] images: the vision encoder starts resident on {resident_dev}; until it answers (and "
+                  "whenever it does not) the encoder above reads the pictures", flush=True)
     else:
         engine, vision, sampling_defaults = MockEngine(tok, a.script or [
             "Thinking about it.</think>\n\nHello from the mock engine."],
@@ -8912,7 +8967,7 @@ def main() -> int:
         raise SystemExit(f"config: {e}")
     if svc.cors_origins:
         print("[maya] browser pages allowed to call /v1/* (CORS): " + ", ".join(svc.cors_origins), flush=True)
-    svc.gpu_index = (gpu_list(cfg) or [0])[0]           # the Monitor reads the card the engine runs on (issue #51)
+    svc.gpu_index = (gpu_list(cfg) or [pinned_gpu_index()])[0]   # the Monitor reads the engine's card (issue #51)
     svc.gpu_indices = gpu_list(cfg)                     # ... or every card of a layer split (issue #112)
     svc.backend = cfg.get("backend")                    # the Monitor's GPU reader: sysfs on AMD/HIP, NVML otherwise
     if cfg.get("backend") == "hip":                      # (Windows: the Monitor finds the engine's cards with its hipInfo)

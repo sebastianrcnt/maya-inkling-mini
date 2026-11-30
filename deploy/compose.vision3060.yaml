@@ -1,0 +1,36 @@
+name: maya-ik2
+
+# PROPOSED, not live: production Inkling 2 Mini on :8097 with the image encoder resident on the RTX 3060 Ti
+# (serve/vision_resident.py) and the VLEND encoder on the RTX 3090 as its automatic fallback.
+#
+# Differences from deploy/compose.yaml:
+#   1. The container sees every GPU (count: all) and CUDA_VISIBLE_DEVICES pins the engine, and the VLEND fallback
+#      encoder, to the 3090 by UUID. The resident encoder alone overrides it with the 3060 Ti's UUID
+#      (vision.resident_device in the config). Listing both UUIDs in device_ids would also work, but then a missing
+#      3060 Ti (riser or PSU failure, card removed) stops the container from starting at all ("nvidia-container-cli:
+#      device error: ...: unknown device"). With count: all the server starts anyway and reads pictures through VLEND.
+#   2. The config is deploy/ik2-mini-heretic-q4-vision3060.json: ik2-mini-heretic-q4.json plus "resident_device",
+#      "resident_timeout_s" and "resident_health_s" in its "vision" entry.
+# The rest (image, volumes, port, user, restart, grace period) is unchanged. Rollback: up -d with deploy/compose.yaml.
+# Set MAYA_VISION_RESIDENT=0 in the environment to turn the resident encoder off without changing the config.
+services:
+  maya-ik2:
+    image: maya-ik2-env:cuda12.8
+    container_name: maya-ik2
+    restart: unless-stopped
+    stop_grace_period: 120s
+    user: "1000:1000"
+    environment:
+      HOME: /tmp
+      CUDA_VISIBLE_DEVICES: GPU-92807059-a94b-5ed5-ad34-ad2eed0b9b46   # the engine's card: the RTX 3090
+    working_dir: /w
+    volumes:
+      - ..:/w
+      - ../build-vision-cuda/bin/maya-vision:/vision/maya-vision:ro
+      - ../models/Inkling-2-Mini-UD-Q4_K_XL.gguf:/vision/tokenizer-model.gguf:ro
+    ports: ["0.0.0.0:8097:8097"]
+    deploy:
+      resources:
+        reservations:
+          devices: [{ driver: nvidia, count: all, capabilities: [gpu] }]
+    command: python serve/server.py --engine maya --config deploy/ik2-mini-heretic-q4-vision3060.json --host 0.0.0.0 --port 8097
