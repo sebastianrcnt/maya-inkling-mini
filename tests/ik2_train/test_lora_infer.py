@@ -60,6 +60,8 @@ def engine(exe, args, env=None, stdin=None, timeout=1800):
     env = dict(env or {})
     if os.environ.get("IK2_PREFILL_I8"):   # (production sets it: the INT8 prefill experts - run the test both ways)
         env.setdefault("IK2_PREFILL_I8", os.environ["IK2_PREFILL_I8"])
+    if os.environ.get("IK2_ATTN_GQA"):   # (production sets it too: the prefill attention kernel)
+        env.setdefault("IK2_ATTN_GQA", os.environ["IK2_ATTN_GQA"])
     for k, v in env.items():
         cmd += ["-e", f"{k}={v}"]
     for i, a in enumerate(args):   # (--dump DIR: the engine writes into it, it does not make it)
