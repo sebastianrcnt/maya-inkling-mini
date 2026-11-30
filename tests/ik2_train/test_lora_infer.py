@@ -1,9 +1,10 @@
 """tests/ik2_train/test_lora_infer.py - LoRA adapters on the inference path, on the real Inkling 2 Mini (needs the whole
 GPU: production stopped).  Each engine run is its own `docker run` of the build image.
 
-  A  no adapter = the code before it, bit for bit: this branch's maya-ik2 against 877a925b's (a reference build of the
-     same flags) - greedy tokens and every decoded token's logits (the resident path, its CUDA graphs) and the
-     prompt's log-probabilities (--dump), and a --serve session (GEN lines, a shared prefix).
+  A  no adapter = the code before it, bit for bit: this branch's maya-ik2 against the production build
+     (IK2_REF_DIR/build/maya-ik2, local/main) - greedy tokens and every decoded token's logits (the resident path, its
+     CUDA graphs) and the prompt's log-probabilities (--dump), and a --serve session (GEN lines, a shared prefix);
+     then again with production's settings (IK2_KV=fp8, --chunk 4096; the --serve session with the DSpark drafter).
   B  an adapter with B = 0 (A random, every site): the log-probabilities and tokens identical to no adapter.
   C  a trained adapter (maya-ik2-train --train-steps over a sequence): the engine's NLL of the sequence with it
      matches the Trainer's loss after the steps (and without it, before), and is lower than without it.
@@ -28,9 +29,12 @@ import time
 import numpy as np
 
 ROOT = pathlib.Path(__file__).resolve().parents[2]
-REF = pathlib.Path(os.environ.get("IK2_REF_DIR", ROOT.parent / "maya-ik2-bwd-ref"))
+REF = pathlib.Path(os.environ.get("IK2_REF_DIR", ROOT.parent / "maya-ik2"))
 MODELS = pathlib.Path(os.environ.get("IK2_MODELS", pathlib.Path.home() / "ml/maya-ik2/models"))
-MODEL = os.environ.get("IK2_MODEL", "Inkling-2-Mini-UD-Q4_K_XL.gguf")
+MODEL = os.environ.get("IK2_MODEL", "Inkling-2-Mini-heretic-attn-UD-Q4_K_XL.gguf")
+DRAFT = os.environ.get("IK2_DRAFT_MODEL", "dspark-Inkling-2-Mini-Q8_0.gguf")
+# the GPU, by UUID (never an index: the PCIe order is not fixed, and another card may be in the box)
+GPU = os.environ.get("IK2_GPU", "GPU-92807059-a94b-5ed5-ad34-ad2eed0b9b46")
 WORK = pathlib.Path(os.environ.get("IK2_LORA_WORK", "/tmp/ik2_lora_test"))
 IMAGE = "maya-ik2-env:cuda12.8"
 CTX = 8192
@@ -43,14 +47,14 @@ ROWS, FAIL = [], []
 
 
 def gpu_free_mib():
-    out = subprocess.run(["nvidia-smi", "--query-gpu=memory.free", "--format=csv,noheader,nounits"],
+    out = subprocess.run(["nvidia-smi", "-i", GPU, "--query-gpu=memory.free", "--format=csv,noheader,nounits"],
                          capture_output=True, text=True, check=True).stdout
     return int(out.split()[0])
 
 
 def engine(exe, args, env=None, stdin=None, timeout=1800):
     """one engine run in the build image: (stdout, seconds)"""
-    cmd = ["docker", "run", "--rm", "-i", "--gpus", "all", "--user", "1000:1000", "-e", "HOME=/tmp",
+    cmd = ["docker", "run", "--rm", "-i", "--gpus", f"device={GPU}", "--user", "1000:1000", "-e", "HOME=/tmp",
            "-v", f"{ROOT}:/w", "-v", f"{REF}:/ref:ro", "-v", f"{MODELS}:/models:ro", "-v", f"{WORK}:/t",
            "-w", "/w"]
     for k, v in (env or {}).items():
@@ -158,10 +162,10 @@ def main():
     seq = q + a + q + a
     T, frm = len(seq), len(q) + 1
     (WORK / "seq.txt").write_text(",".join(map(str, seq)))
-    new, ref, trn = "/w/build-train/maya-ik2", "/ref/build/maya-ik2", "/w/build-train/maya-ik2-train"
+    new, ref, trn = "/w/build/maya-ik2", "/ref/build/maya-ik2", "/w/build-train/maya-ik2-train"
     tim = {}
 
-    print("A  no adapter: this branch against 877a925b", flush=True)
+    print("A  no adapter: this branch against the production build", flush=True)
     outs = {}
     for tag, exe in (("ref", ref), ("new", new)):
         lo = f"/t/logits_{tag}.f32"
@@ -184,6 +188,29 @@ def main():
         sv[tag] = [" ".join(ln.split()[:2]) if ln.startswith("DONE") else ln for ln in sv[tag]]
     row("A --serve: 3 requests' tokens (cached prefix, speculation off/on as built)", sv["ref"] == sv["new"],
         f"{len(sv['new'])} lines")
+
+    print("A2 no adapter, production's settings (IK2_KV=fp8, --chunk 4096; --serve with the drafter)", flush=True)
+    penv = {"IK2_KV": "fp8", "IK2_DRAFT_CTX": "65536"}
+    pargs = ["--chunk", "4096"]
+    po, pl = {}, {}
+    for tag, exe in (("ref", ref), ("new", new)):
+        lo = f"/t/plogits_{tag}.f32"
+        o, _ = engine(exe, ["--tokens", "@/t/seq.txt", "--gen", "48"] + pargs, env={**penv, "IK2_LOGITS_OUT": lo})
+        po[tag] = gen_tokens(o)
+        engine(exe, ["--tokens", "@/t/seq.txt", "--gen", "0", "--dump", f"/t/pdump_{tag}"] + pargs, env=penv)
+        pl[tag] = logprobs(WORK / f"pdump_{tag}", T)
+    row("A2 greedy tokens (48)", po["ref"] == po["new"], f"{sum(x == y for x, y in zip(po['ref'], po['new']))}/48 equal")
+    b1, b2 = (WORK / "plogits_ref.f32").read_bytes(), (WORK / "plogits_new.f32").read_bytes()
+    row("A2 decoded tokens' logits, bytes", b1 == b2 and len(b1) > 0, f"{len(b1)} bytes")
+    row("A2 prompt log-probabilities (--dump), bytes", pl["ref"].tobytes() == pl["new"].tobytes(),
+        f"max |d| {np.abs(pl['ref'] - pl['new']).max():.1e}")
+    psv = {}
+    for tag, exe in (("ref", ref), ("new", new)):
+        o, _ = engine(exe, ["--serve", "--draft", f"/models/{DRAFT}"] + pargs, env=penv, stdin=serve_in)
+        psv[tag] = [ln for ln in o.splitlines() if ln.startswith("T ") or ln.startswith("DONE")]
+        psv[tag] = [" ".join(ln.split()[:2]) if ln.startswith("DONE") else ln for ln in psv[tag]]
+    row("A2 --serve with the drafter: 3 requests' tokens", psv["ref"] == psv["new"] and len(psv["new"]) > 3,
+        f"{len(psv['new'])} lines")
 
     print("B  an adapter with B = 0", flush=True)
     A0 = {(l, s): rng.standard_normal((16, IN[s])) / np.sqrt(IN[s]) for l in range(NL) for s in SITES}
@@ -257,7 +284,7 @@ def main():
         if ln.startswith("T "):
             cur.append(int(ln.split()[1]))
         elif ln.startswith("DONE"):
-            reqs.append((cur, int(ln.split()[-1])))
+            reqs.append((cur, int(ln.split()[8])))   # (DONE's 9th field: the prompt tokens reused)
             cur = []
     lists = [ln for ln in o.splitlines() if ln.startswith("LORA_LIST")]
     row("E LORA_LOAD / LORA_LIST / LORA_UNLOAD", len(lists) == 2 and lists[0].startswith("LORA_LIST t:16:") and
