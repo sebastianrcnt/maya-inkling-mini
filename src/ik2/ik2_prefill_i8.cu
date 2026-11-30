@@ -285,7 +285,7 @@ __global__ void __launch_bounds__(kThreads, 1) experts_i8_kernel(const I8Args A)
 #pragma unroll
                 for (int b = 0; b < NT; ++b)
 #pragma unroll
-                    for (int c = 0; c < 4; ++c) ci[a][b][c] = 0;
+                    for (int c = 0; c < 4; ++c) ci[a][b][c] = 0x4B400000;   // (the sum lands as M + sum in F32 bits)
 #pragma unroll
             for (int kk = 0; kk < KG / 32; ++kk) {
                 const int k0 = gi * KG + kk * 32;
@@ -304,20 +304,24 @@ __global__ void __launch_bounds__(kThreads, 1) experts_i8_kernel(const I8Args A)
 #pragma unroll
                     for (int n = 0; n < NT; ++n) mma_s8(ci[mt][n], af[mt], bf[n][0], bf[n][1]);
             }
-            float sw[MT][2], sa[NT][2];
+            // the group's sum: (M + sum) sa - M sa, then times sw - two FMA an element, no integer op
+            float sw[MT][2], sa[NT][2], ma[NT][2];
 #pragma unroll
             for (int mt = 0; mt < MT; ++mt)
                 sw[mt][0] = ws[(wrow0 + mt * 16 + g) * G + gi], sw[mt][1] = ws[(wrow0 + mt * 16 + g + 8) * G + gi];
 #pragma unroll
-            for (int n = 0; n < NT; ++n)
+            for (int n = 0; n < NT; ++n) {
                 sa[n][0] = xs[(wtok0 + n * 8 + 2 * t4) * G + gi], sa[n][1] = xs[(wtok0 + n * 8 + 2 * t4 + 1) * G + gi];
+                ma[n][0] = -12582912.0f * sa[n][0], ma[n][1] = -12582912.0f * sa[n][1];
+            }
 #pragma unroll
             for (int mt = 0; mt < MT; ++mt)
 #pragma unroll
                 for (int n = 0; n < NT; ++n)
 #pragma unroll
                     for (int c = 0; c < 4; ++c)
-                        acc[mt][n][c] = fmaf(s32_f32(ci[mt][n][c]), sw[mt][c >> 1] * sa[n][c & 1], acc[mt][n][c]);
+                        acc[mt][n][c] = fmaf(fmaf(__int_as_float(ci[mt][n][c]), sa[n][c & 1], ma[n][c & 1]),
+                                             sw[mt][c >> 1], acc[mt][n][c]);
         }
     };
 
