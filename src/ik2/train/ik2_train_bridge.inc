@@ -97,7 +97,7 @@ tr::TModel train_view(Model& M, std::vector<const uint8_t**>& dn_tabs) {
 }
 
 struct TrainCli {
-    int steps = 0, from = 1, rank = 16, q_chunk = 256;
+    int steps = 0, from = 1, rank = 16, q_chunk = 1024;
     float lr = 1e-4f, alpha = 16.0f, max_norm = 1.0f;
     bool host_ckpt = true;
     std::string out;   // the adapters' F32 values (and a .json beside them with where each sits)

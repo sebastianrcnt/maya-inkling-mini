@@ -84,7 +84,7 @@ struct LoraCfg {
 
 struct TrainOpts {
     int T = 0;                 // the sequence's length (one sequence, from position 0)
-    int q_chunk = 256;         // the attention's queries a chunk
+    int q_chunk = 1024;        // the attention's queries a chunk (IK2_TRAIN_QCHUNK)
     int slot_chunk = 8192;     // the experts' routed rows a chunk
     int head_rows = 512, head_vocab = 8192;   // the head's chunks
     bool ckpt_host = false;    // the visits' checkpoints in pinned host memory (else VRAM)
