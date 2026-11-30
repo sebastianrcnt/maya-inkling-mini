@@ -25,7 +25,7 @@ constexpr int kBN = 128;            // weight rows a block (gate / up: 64 of gat
 constexpr int kBT = 128;            // rows of tokens a block
 constexpr int kKS = 128;            // values of K a pipeline stage
 constexpr int kLd = kKS + 16;       // smem row stride in bytes (ldmatrix without bank conflicts)
-constexpr int kThreads = 256;
+constexpr int kThreads = 512;     // 16 warps: 4 a scheduler (registers <= 128)
 
 void check_i8(const char* what) {
     const cudaError_t e = cudaGetLastError();
@@ -160,6 +160,8 @@ struct I8Args {
 template <bool GU, int WT, int KG>
 __global__ void __launch_bounds__(kThreads, 1) experts_i8_kernel(const I8Args A) {
     constexpr int G = kKS / KG;   // scale groups a stage
+    constexpr int WM = 32, WN = 32, MT = WM / 16, NT = WN / 8, NWR = kBN / WM;   // a warp: 32 rows x 32 tokens
+    constexpr int TPW = kBT / (kThreads / 32);                                    // epilogue tokens a warp
     extern __shared__ __align__(16) uint8_t smem[];
     int8_t* As = (int8_t*) smem;                       // [2][kBN][kLd]
     int8_t* Bs = As + 2 * kBN * kLd;                   // [2][kBT][kLd]
@@ -173,62 +175,74 @@ __global__ void __launch_bounds__(kThreads, 1) experts_i8_kernel(const I8Args A)
     const int K = A.K;
     const int nks = K / kKS;
 
-    // this thread's weight row and its half of a stage (64 values)
-    const int wr = tid >> 1, wh = tid & 1;
+    // this thread's weight row and its quarter of a stage (32 values): half wh (the 64-value block), sub-half sh
+    const int wr = tid >> 2, wh = (tid >> 1) & 1, sh = tid & 1;
     const size_t rb = WT == kNVFP4 ? (size_t) (K / 64) * 36 : (size_t) (K / 32) * 34;
     const uint8_t* wrow;
     if (GU) wrow = blob + (wr < 64 ? 0 : A.off) + (size_t) (blockIdx.x * 64 + (wr & 63)) * rb;
     else wrow = blob + A.off + (size_t) (blockIdx.x * kBN + wr) * rb;
-    constexpr int NW = WT == kNVFP4 ? 9 : 17;
+    // NVFP4: the block's scales word and its two sub-blocks' 4 words; Q8_0: the 9 words around its 34-byte block
+    constexpr int NW = WT == kNVFP4 ? 5 : 9;
     uint32_t wv[NW];
     auto load_w = [&](int ks) {
-        const uint32_t* p = (const uint32_t*) (wrow + (size_t) (2 * ks + wh) * (WT == kNVFP4 ? 36 : 68));
+        if constexpr (WT == kNVFP4) {
+            const uint32_t* p = (const uint32_t*) (wrow + (size_t) (2 * ks + wh) * 36);
+            wv[0] = __ldg(p);
 #pragma unroll
-        for (int i = 0; i < NW; ++i) wv[i] = __ldg(p + i);
+            for (int i = 0; i < 4; ++i) wv[1 + i] = __ldg(p + 1 + 4 * sh + i);
+        } else {
+            const size_t o = (size_t) (4 * ks + 2 * wh + sh) * 34;
+            const uint32_t* p = (const uint32_t*) (wrow + (o & ~(size_t) 3));
+#pragma unroll
+            for (int i = 0; i < 9; ++i) wv[i] = __ldg(p + i);
+        }
     };
     auto decode = [&](int st) {
-        int8_t* dst = As + (size_t) st * kBN * kLd + (size_t) wr * kLd + wh * 64;
-        float* ws = Ws + (size_t) st * kBN * G + wr * G + wh * (G / 2);
+        int8_t* dst = As + (size_t) st * kBN * kLd + (size_t) wr * kLd + wh * 64 + sh * 32;
+        float* ws = Ws + (size_t) st * kBN * G + wr * G;
         if constexpr (WT == kNVFP4) {
             float d[4];
 #pragma unroll
             for (int i = 0; i < 4; ++i) d[i] = ue4m3_half((wv[0] >> (8 * i)) & 0xFFu);
-#pragma unroll
-            for (int gq = 0; gq < 64 / KG; ++gq) {   // (KG 64: one group of 4 sub-blocks; 32: two of 2)
-                constexpr int NS = KG / 16;
-                float dm = 0.0f;
-#pragma unroll
-                for (int i = 0; i < NS; ++i) dm = fmaxf(dm, d[gq * NS + i]);
-                const float inv = dm > 0.0f ? 10.0f / dm : 0.0f;
-                ws[gq] = dm * 0.1f;
-#pragma unroll
-                for (int i = 0; i < NS; ++i) {
-                    const int sb = gq * NS + i;
-                    const NvTab t = nv_tab(d[sb] * inv);
-                    const uint32_t w0 = wv[1 + 2 * sb], w1 = wv[2 + 2 * sb];
-                    *(uint4*) (dst + sb * 16) =
-                        make_uint4(nv_expand(w0, t, false), nv_expand(w1, t, false), nv_expand(w0, t, true),
-                                   nv_expand(w1, t, true));
-                }
+            // KG 64: one group of the 4 sub-blocks; KG 32: this thread's 2
+            const float dm = KG == 64 ? fmaxf(fmaxf(d[0], d[1]), fmaxf(d[2], d[3])) : fmaxf(d[2 * sh], d[2 * sh + 1]);
+            const float inv = dm > 0.0f ? 10.0f / dm : 0.0f;
+            if (KG == 64) {
+                if (!sh) ws[wh] = dm * 0.1f;
+            } else {
+                ws[2 * wh + sh] = dm * 0.1f;
             }
-        } else {   // Q8_0, KG 32: two blocks of 34 bytes, the words 4-byte aligned at the first's start
-            ws[0] = __half2float(__ushort_as_half((uint16_t) (wv[0] & 0xFFFFu)));
-            ws[1] = __half2float(__ushort_as_half((uint16_t) (wv[8] >> 16)));
-            uint32_t q0[8];
 #pragma unroll
-            for (int j = 0; j < 8; ++j) q0[j] = prmt(wv[j], wv[j + 1], 0x5432u);
-            *(uint4*) (dst) = make_uint4(q0[0], q0[1], q0[2], q0[3]);
-            *(uint4*) (dst + 16) = make_uint4(q0[4], q0[5], q0[6], q0[7]);
-            *(uint4*) (dst + 32) = make_uint4(wv[9], wv[10], wv[11], wv[12]);
-            *(uint4*) (dst + 48) = make_uint4(wv[13], wv[14], wv[15], wv[16]);
+            for (int i = 0; i < 2; ++i) {
+                const NvTab t = nv_tab(d[2 * sh + i] * inv);
+                const uint32_t w0 = wv[1 + 2 * i], w1 = wv[2 + 2 * i];
+                *(uint4*) (dst + i * 16) = make_uint4(nv_expand(w0, t, false), nv_expand(w1, t, false),
+                                                      nv_expand(w0, t, true), nv_expand(w1, t, true));
+            }
+        } else {   // Q8_0 (KG 32): its scale and 32 values, the block at 2 bytes into the first word when sh = 1
+            uint32_t q[8];
+            float d;
+            if (sh) {
+                d = __half2float(__ushort_as_half((uint16_t) (wv[0] >> 16)));
+#pragma unroll
+                for (int j = 0; j < 8; ++j) q[j] = wv[1 + j];
+            } else {
+                d = __half2float(__ushort_as_half((uint16_t) (wv[0] & 0xFFFFu)));
+#pragma unroll
+                for (int j = 0; j < 8; ++j) q[j] = prmt(wv[j], wv[j + 1], 0x5432u);
+            }
+            ws[2 * wh + sh] = d;
+            *(uint4*) (dst) = make_uint4(q[0], q[1], q[2], q[3]);
+            *(uint4*) (dst + 16) = make_uint4(q[4], q[5], q[6], q[7]);
         }
     };
-    // the token rows: 4 16-byte chunks a thread a stage, and a row's G scales (threads 0..127)
-    const int8_t* bsrc[4];
-    bool bok[4];
+    // the token rows: 2 16-byte chunks a thread a stage, and a row's G scales (threads 0..127)
+    constexpr int NB = kBT * 8 / kThreads;
+    const int8_t* bsrc[NB];
+    bool bok[NB];
 #pragma unroll
-    for (int j = 0; j < 4; ++j) {
-        const int t = (tid >> 3) + 32 * j;
+    for (int j = 0; j < NB; ++j) {
+        const int t = (tid >> 3) + (kThreads / 8) * j;
         bok[j] = t < nt;
         const int row = bok[j] ? (GU ? A.gidx[r0 + t] : r0 + t) : 0;
         bsrc[j] = A.xq + (size_t) row * K + (tid & 7) * 16;
@@ -238,7 +252,8 @@ __global__ void __launch_bounds__(kThreads, 1) experts_i8_kernel(const I8Args A)
     auto load_b = [&](int ks, int st) {
         int8_t* bs = Bs + (size_t) st * kBT * kLd;
 #pragma unroll
-        for (int j = 0; j < 4; ++j) cp16(bs + ((tid >> 3) + 32 * j) * kLd + (tid & 7) * 16, bsrc[j] + ks * kKS, bok[j]);
+        for (int j = 0; j < NB; ++j)
+            cp16(bs + ((tid >> 3) + (kThreads / 8) * j) * kLd + (tid & 7) * 16, bsrc[j] + ks * kKS, bok[j]);
         if (tid < kBT) {
             float* xs = Xs + (size_t) st * kBT * G + tid * G;
             if (G == 2) cp8(xs, ssrc + ks * G, sok);
@@ -246,14 +261,14 @@ __global__ void __launch_bounds__(kThreads, 1) experts_i8_kernel(const I8Args A)
         }
     };
 
-    const int wrow0 = (warp & 1) * 64, wtok0 = (warp >> 1) * 32;
+    const int wrow0 = (warp % NWR) * WM, wtok0 = (warp / NWR) * WN;
     const bool active = wtok0 < nt;
     const int g = lane >> 2, t4 = lane & 3;
-    float acc[4][4][4];
+    float acc[MT][NT][4];
 #pragma unroll
-    for (int a = 0; a < 4; ++a)
+    for (int a = 0; a < MT; ++a)
 #pragma unroll
-        for (int b = 0; b < 4; ++b)
+        for (int b = 0; b < NT; ++b)
 #pragma unroll
             for (int c = 0; c < 4; ++c) acc[a][b][c] = 0.0f;
 
@@ -264,42 +279,42 @@ __global__ void __launch_bounds__(kThreads, 1) experts_i8_kernel(const I8Args A)
         const float* xs = Xs + (size_t) st * kBT * G;
 #pragma unroll
         for (int gi = 0; gi < G; ++gi) {
-            int ci[4][4][4];
+            int ci[MT][NT][4];
 #pragma unroll
-            for (int a = 0; a < 4; ++a)
+            for (int a = 0; a < MT; ++a)
 #pragma unroll
-                for (int b = 0; b < 4; ++b)
+                for (int b = 0; b < NT; ++b)
 #pragma unroll
                     for (int c = 0; c < 4; ++c) ci[a][b][c] = 0;
 #pragma unroll
             for (int kk = 0; kk < KG / 32; ++kk) {
                 const int k0 = gi * KG + kk * 32;
-                uint32_t af[4][4], bf[4][2];
+                uint32_t af[MT][4], bf[NT][2];
 #pragma unroll
-                for (int mt = 0; mt < 4; ++mt)
+                for (int mt = 0; mt < MT; ++mt)
                     ldsm4(af[mt], as + (wrow0 + mt * 16 + (lane & 15)) * kLd + k0 + (lane >> 4) * 16);
 #pragma unroll
-                for (int p = 0; p < 2; ++p) {
+                for (int p = 0; p < NT / 2; ++p) {
                     uint32_t r[4];
                     ldsm4(r, bs + (wtok0 + p * 16 + (lane & 7) + ((lane >> 4) << 3)) * kLd + k0 + ((lane >> 3) & 1) * 16);
                     bf[2 * p][0] = r[0], bf[2 * p][1] = r[1], bf[2 * p + 1][0] = r[2], bf[2 * p + 1][1] = r[3];
                 }
 #pragma unroll
-                for (int mt = 0; mt < 4; ++mt)
+                for (int mt = 0; mt < MT; ++mt)
 #pragma unroll
-                    for (int n = 0; n < 4; ++n) mma_s8(ci[mt][n], af[mt], bf[n][0], bf[n][1]);
+                    for (int n = 0; n < NT; ++n) mma_s8(ci[mt][n], af[mt], bf[n][0], bf[n][1]);
             }
-            float sw[4][2], sa[4][2];
+            float sw[MT][2], sa[NT][2];
 #pragma unroll
-            for (int mt = 0; mt < 4; ++mt)
+            for (int mt = 0; mt < MT; ++mt)
                 sw[mt][0] = ws[(wrow0 + mt * 16 + g) * G + gi], sw[mt][1] = ws[(wrow0 + mt * 16 + g + 8) * G + gi];
 #pragma unroll
-            for (int n = 0; n < 4; ++n)
+            for (int n = 0; n < NT; ++n)
                 sa[n][0] = xs[(wtok0 + n * 8 + 2 * t4) * G + gi], sa[n][1] = xs[(wtok0 + n * 8 + 2 * t4 + 1) * G + gi];
 #pragma unroll
-            for (int mt = 0; mt < 4; ++mt)
+            for (int mt = 0; mt < MT; ++mt)
 #pragma unroll
-                for (int n = 0; n < 4; ++n)
+                for (int n = 0; n < NT; ++n)
 #pragma unroll
                     for (int c = 0; c < 4; ++c)
                         acc[mt][n][c] = fmaf(s32_f32(ci[mt][n][c]), sw[mt][c >> 1] * sa[n][c & 1], acc[mt][n][c]);
@@ -329,16 +344,16 @@ __global__ void __launch_bounds__(kThreads, 1) experts_i8_kernel(const I8Args A)
         constexpr int ld = kBT + 1;
         if (active)
 #pragma unroll
-            for (int mt = 0; mt < 4; ++mt)
+            for (int mt = 0; mt < MT; ++mt)
 #pragma unroll
-                for (int n = 0; n < 4; ++n)
+                for (int n = 0; n < NT; ++n)
 #pragma unroll
                     for (int c = 0; c < 4; ++c)
                         Cs[(wrow0 + mt * 16 + g + (c >> 1) * 8) * ld + wtok0 + n * 8 + 2 * t4 + (c & 1)] = acc[mt][n][c];
         __syncthreads();
         const int F = A.N, j0 = blockIdx.x * 64;
-        for (int ti = 0; ti < kBT / 8; ++ti) {
-            const int tk = warp * (kBT / 8) + ti;
+        for (int ti = 0; ti < TPW; ++ti) {
+            const int tk = warp * TPW + ti;
             if (tk >= nt) break;
             const int row = r0 + tk;
             const float sgv = A.sg ? A.sg[row] : 1.0f, suv = A.su ? A.su[row] : 1.0f;
@@ -375,16 +390,16 @@ __global__ void __launch_bounds__(kThreads, 1) experts_i8_kernel(const I8Args A)
         constexpr int ld = kBN + 4;
         if (active)
 #pragma unroll
-            for (int mt = 0; mt < 4; ++mt)
+            for (int mt = 0; mt < MT; ++mt)
 #pragma unroll
-                for (int n = 0; n < 4; ++n)
+                for (int n = 0; n < NT; ++n)
 #pragma unroll
                     for (int c = 0; c < 4; ++c)
                         Cs[(wtok0 + n * 8 + 2 * t4 + (c & 1)) * ld + wrow0 + mt * 16 + g + (c >> 1) * 8] = acc[mt][n][c];
         __syncthreads();
         const int C = A.N, n0 = blockIdx.x * kBN;
-        for (int ti = 0; ti < kBT / 8; ++ti) {
-            const int tk = warp * (kBT / 8) + ti;
+        for (int ti = 0; ti < TPW; ++ti) {
+            const int tk = warp * TPW + ti;
             if (tk >= nt) break;
             ((float4*) (A.y + (size_t) (r0 + tk) * C + n0))[lane] = ((const float4*) (Cs + tk * ld))[lane];
         }
