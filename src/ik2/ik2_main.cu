@@ -1784,7 +1784,13 @@ void conv_write(const float* x, float* hist, const float* w, int T, int C, const
     abl_write(out, res, T, C, vis, layer, is_moe);
 }
 // one token's MoE write: the combine and the conv after it (W.y32 -> W.h, the stream W.r added), `ablating` as above
+bool lora_ffn_on(int l);   // (ik2_lora.inc)
+void lora_moe_combine_conv(int C, int l, const float* y, const int* inv, const float* wt, int K, float* hist,
+                           const float* w, const float* res, float* out);
 void combine_write(const Work& W, const Layer& Ly, int K, int C, int vis, int layer, bool ablating) {
+    if (lora_ffn_on(layer))   // (adapters: the ffn site's up product in the sum, ik2_lora.inc)
+        lora_moe_combine_conv(C, layer, W.y32, W.inv, W.wt, K, Ly.h_mlp, Ly.sc_mlp, ablating ? nullptr : W.r, W.h);
+    else
     k::moe_combine_conv(W.y32, W.inv, W.wt, K, C, Ly.h_mlp, Ly.sc_mlp, ablating ? nullptr : W.r, W.h, g_s);
     if (ablating) abl_write(W.h, W.r, 1, C, vis, layer, true);
 }
@@ -3089,6 +3095,8 @@ struct FastGraph {
     cudaGraphExec_t exec = nullptr;
 };
 FastGraph g_fgraph[4];      // by OutMode
+FastGraph g_fgraph_lora[4];  // ... with adapters selected (ik2_lora.inc), for the set of g_fgraph_lgen
+int g_fgraph_lgen = -1;
 bool g_graph_full = false;  // the card has no device memory left for one more graph: no new ones, the launches go one by one
 // G's capture has ended: its graph instantiated.  False when the card has no device memory left for it (a graph's
 // executable holds device memory, and --parallel records one a set of conversations): then G stays empty, no graph is
@@ -3590,7 +3598,36 @@ void fast_token_launches(Model& M, Work& W, OutMode out_mode) {
         // the projections, straight over the blocks
         float *q_p, *k_p, *v_p, *r_p, *gate_p, *kd_p = nullptr, *vd_p = nullptr;
         // (k's and v's short convs ride their products' launches - mv1c - and the sinks the clips' launch below)
-        if (Ly.sliding) {
+        if (g_lora_on) {   // (adapters, ik2_lora.inc: the products, the sites' terms on them, then the convs)
+            const float* xk = sep ? W.xk : W.xq;
+            const float* xv = sep ? W.xv : W.xq;
+            if (Ly.sliding) {
+                q_p = W.qkv, k_p = q_p + HD, v_p = k_p + KD, r_p = v_p + KD, gate_p = r_p + HR;
+                if (Ly.wqkvrg.N > 0) {
+                    const Mat& m = Ly.wqkvrg;
+                    mv1(mat_rows(m, 0, HD), W.xq, q_p);
+                    mv1(mat_rows(m, HD, KD), xk, k_p);
+                    mv1(mat_rows(m, HD + KD, KD), xv, v_p);
+                    mv1(mat_rows(m, HD + 2 * KD, m.N - HD - 2 * KD), W.xq, r_p);
+                } else {
+                    mv1(Ly.wq, W.xq, q_p), mv1(Ly.wk, xk, k_p), mv1(Ly.wv, xv, v_p);
+                    mv1(Ly.wr, W.xq, r_p), mv1(Ly.wgate, W.xq, gate_p);
+                }
+            } else {
+                q_p = W.qkv, r_p = q_p + HD, gate_p = r_p + HR;
+                if (Ly.wqrg.N > 0) mv1(Ly.wqrg, W.xq, W.qkv);
+                else mv1(Ly.wq, W.xq, q_p), mv1(Ly.wr, W.xq, r_p), mv1(Ly.wgate, W.xq, gate_p);
+                k_p = W.kk, v_p = W.vv, kd_p = W.dyn, vd_p = W.dyn + (size_t) c.KV * 4;
+                k::mv_f16(Ly.sc_k_dyn16, c.KV * 4, C, W.xk, kd_p, g_s);
+                k::mv_f16(Ly.sc_v_dyn16, c.KV * 4, C, W.xv, vd_p, g_s);
+                mv1(Ly.wk, xk, k_p), mv1(Ly.wv, xv, v_p);
+            }
+            lora_site32(c, l, 0, W.xq, C, 1, q_p, HD);
+            lora_site32(c, l, 1, xk, C, 1, k_p, KD);
+            lora_site32(c, l, 2, xv, C, 1, v_p, KD);
+            k::conv4_res(k_p, Ly.h_k, Ly.sc_k, kd_p, kd_p ? c.KV : 0, 1, KD, nullptr, W.kconv, g_s);
+            k::conv4_res(v_p, Ly.h_v, Ly.sc_v, vd_p, vd_p ? c.KV : 0, 1, KD, nullptr, W.vconv, g_s);
+        } else if (Ly.sliding) {
             q_p = W.qkv, k_p = q_p + HD, v_p = k_p + KD, r_p = v_p + KD, gate_p = r_p + HR;
             if (Ly.wqkvrg.N > 0) {
                 const Mat& m = Ly.wqkvrg;   // q | k | v | r | gate
@@ -3704,7 +3741,13 @@ void fast_token_launches(Model& M, Work& W, OutMode out_mode) {
         const bool first = l % c.block == 0;
         if (first) CU(cudaMemcpyAsync(blk(nb), W.h, Cb, cudaMemcpyDeviceToDevice, g_s));
         const bool ab = abl::wants(vis, l, false);   // (--ablate: the conv's output alone, projected, then the stream added)
-        mv1c(Ly.wo, W.o, W.tmp, k::MvConv{0, C, Ly.h_attn, Ly.sc_attn, nullptr, 0, first || ab ? nullptr : W.h, W.r});
+        if (g_lora_on) {   // (adapters: the product, the o site's term, the conv)
+            mv1(Ly.wo, W.o, W.tmp);
+            lora_site32(c, l, 3, W.o, HD, 1, W.tmp, C);
+            k::conv4_res(W.tmp, Ly.h_attn, Ly.sc_attn, nullptr, 0, 1, C, first || ab ? nullptr : W.h, W.r, g_s);
+        } else {
+            mv1c(Ly.wo, W.o, W.tmp, k::MvConv{0, C, Ly.h_attn, Ly.sc_attn, nullptr, 0, first || ab ? nullptr : W.h, W.r});
+        }
         if (ab) abl_write(W.r, first ? nullptr : W.h, 1, C, vis, l, false);
         if (first) ++nb;
         // the MoE: its input, the router and the picks' tables on the device, the experts
@@ -3724,6 +3767,7 @@ void fast_token_launches(Model& M, Work& W, OutMode out_mode) {
             }
         }
         k::mv_f16(Ly.router16, c.E, C, W.xq, W.rlog, g_s);
+        lora_ffn_down32(c, l, W.xq, 1);   // (adapters: the ffn site's down product of the MoE's input)
         int* rtop = W.route_d;
         float* rw = (float*) (W.route_d + c.K);
         // (NVFP4 experts go through the tensor cores, their input as two FP16 limbs the router's launch writes)
@@ -4427,11 +4471,17 @@ void fast_token(Model& M, int tok, int pos, OutMode out_mode, std::vector<float>
         for (auto& G : g_fgraph)                                  //  conversation's state pointers; --ablate: its launches)
             if (G.exec) cudaGraphExecDestroy(G.exec), cudaGraphDestroy(G.graph), G.exec = nullptr, G.graph = nullptr;
         g_fgraph_slot = g_slot_cur, g_fgraph_abl = abl::cur();
+        g_fgraph_lgen = -1;   // (and the ones with adapters)
+    }
+    if (g_lora_on && g_fgraph_lgen != g_lora_gen) {   // (adapters: their graphs hold the set's and scratch's pointers)
+        for (auto& G : g_fgraph_lora)
+            if (G.exec) cudaGraphExecDestroy(G.exec), cudaGraphDestroy(G.graph), G.exec = nullptr, G.graph = nullptr;
+        g_fgraph_lgen = g_lora_gen;
     }
     if (!g_graph || g_kv_streaming) {   // (streamed visits: the copies follow the position - launched as they go)
         fast_token_launches(M, W, out_mode);
     } else {
-        FastGraph& G = g_fgraph[(int) out_mode];
+        FastGraph& G = (g_lora_on ? g_fgraph_lora : g_fgraph)[(int) out_mode];
         if (!G.exec && !g_graph_full) {   // the first token of this kind: its launches recorded
             CU(cudaStreamBeginCapture(g_s, cudaStreamCaptureModeThreadLocal));
             fast_token_launches(M, W, out_mode);
@@ -4480,6 +4530,8 @@ struct BlockBufs {
 };
 BlockBufs g_blk;
 FastGraph g_bgraph[kBlockMax + 1][4];   // by window size and OutMode
+FastGraph g_bgraph_lora[kBlockMax + 1][4];   // ... with adapters selected
+int g_bgraph_lgen = -1;
 
 void block_init(Model& M) {
     if (g_blk.ready) return;
@@ -4751,6 +4803,11 @@ void fast_block_launches(Model& M, Work& W, int T, OutMode out_mode) {
             }
             q_p = W.qkv, r_p = W.qkv + HD + 2 * KD, gate_p = r_p + HR;
             q_ld = r_ld = gate_ld = N;
+            if (g_lora_on) {   // (adapters: the sites' terms on the products, before the convs)
+                lora_site32(c, l, 0, W.xq, C, T, W.qkv, N);
+                lora_site32(c, l, 1, sep ? W.xk : W.xq, C, T, W.qkv + HD, N);
+                lora_site32(c, l, 2, sep ? W.xv : W.xq, C, T, W.qkv + HD + KD, N);
+            }
             if (g_blk_fuse) {   // (k's and v's convs: one launch)
                 k::conv_block2(W.qkv + HD, Ly.h_k, Ly.sc_k, nullptr, W.kconv, Ly.rec_old[0], Ly.rec_x[0],
                                W.qkv + HD + KD, Ly.h_v, Ly.sc_v, nullptr, W.vconv, Ly.rec_old[1], Ly.rec_x[1], N, 0, 0, T,
@@ -4786,6 +4843,11 @@ void fast_block_launches(Model& M, Work& W, int T, OutMode out_mode) {
             else tile_rows(Ly.wk, 0, KD, W.xk16, T, W.kk, KD);
             if (ex || !Ly.wv.q8) exact_rows(Ly.wv, 0, KD, W.xv, C, T, W.vv, KD);
             else tile_rows(Ly.wv, 0, KD, W.xv16, T, W.vv, KD);
+            if (g_lora_on) {
+                lora_site32(c, l, 0, W.xq, C, T, W.qkv, N);
+                lora_site32(c, l, 1, W.xk, C, T, W.kk, KD);
+                lora_site32(c, l, 2, W.xv, C, T, W.vv, KD);
+            }
             if (g_blk_fuse) {
                 k::conv_block2(W.kk, Ly.h_k, Ly.sc_k, kd, W.kconv, Ly.rec_old[0], Ly.rec_x[0], W.vv, Ly.h_v, Ly.sc_v, vd,
                                W.vconv, Ly.rec_old[1], Ly.rec_x[1], KD, DL, c.KV, T, KD, KD, g_s);
@@ -4883,6 +4945,7 @@ void fast_block_launches(Model& M, Work& W, int T, OutMode out_mode) {
         if (first) CU(cudaMemcpyAsync(blk(nb), W.h, TCb, cudaMemcpyDeviceToDevice, g_s));
         if (ex || !Ly.wo.q8) exact_rows(Ly.wo, 0, C, W.o, HD, T, W.tmp, C);
         else tile_rows(Ly.wo, 0, C, W.x16, T, W.tmp, C);
+        lora_site32(c, l, 3, W.o, HD, T, W.tmp, C);   // (adapters)
         bool ab = abl::wants(vis, l, false);   // (--ablate: as the token path's - the conv alone, projected, the stream added)
         k::conv_block(W.tmp, C, Ly.h_attn, Ly.sc_attn, nullptr, 0, 0, T, C, first || ab ? nullptr : W.h, C, W.r, C,
                       Ly.rec_old[2], Ly.rec_x[2], g_s);
@@ -4905,6 +4968,7 @@ void fast_block_launches(Model& M, Work& W, int T, OutMode out_mode) {
             }
         }
         k::mv_f16_rows(Ly.router16, c.E, C, W.xq, C, T, W.rlog, c.E, g_s);
+        lora_ffn_down32(c, l, W.xq, T);   // (adapters)
         int* rtop = W.route_d;
         float* rw = (float*) (W.route_d + S);
         k::route_rows(W.rlog, Ly.probs_b, T, c.E, c.K, c.route_scale, rtop, rw, g_s);
@@ -4996,6 +5060,7 @@ void fast_block_launches(Model& M, Work& W, int T, OutMode out_mode) {
         // (the experts' combine and the conv after it stay two launches: as one - a thread a channel, walking the
         //  tokens' picks - it took 9.4 us where the two take 7)
         k::moe_combine_f32(W.y32, g_blk.inv, g_blk.wt, T, c.K, C, W.tmp, false, g_s);
+        lora_ffn_up(c, l, W.tmp, T);   // (adapters)
         ab = abl::wants(vis, l, true);   // (the MoE write, as the attention write above)
         k::conv_block(W.tmp, C, Ly.h_mlp, Ly.sc_mlp, nullptr, 0, 0, T, C, ab ? nullptr : W.r, C, W.h, C, Ly.rec_old[3],
                       Ly.rec_x[3], g_s);
@@ -5055,8 +5120,15 @@ void fast_block(Model& M, const int* tok, int T, int pos0, OutMode out_mode, std
                 for (auto& G : row)
                     if (G.exec) cudaGraphExecDestroy(G.exec), cudaGraphDestroy(G.graph), G.exec = nullptr, G.graph = nullptr;
             g_bgraph_abl = abl::cur();
+            g_bgraph_lgen = -1;
         }
-        FastGraph& G = g_bgraph[T][(int) out_mode];
+        if (g_lora_on && g_bgraph_lgen != g_lora_gen) {
+            for (auto& row : g_bgraph_lora)
+                for (auto& G : row)
+                    if (G.exec) cudaGraphExecDestroy(G.exec), cudaGraphDestroy(G.graph), G.exec = nullptr, G.graph = nullptr;
+            g_bgraph_lgen = g_lora_gen;
+        }
+        FastGraph& G = (g_lora_on ? g_bgraph_lora : g_bgraph)[T][(int) out_mode];
         if (!G.exec && !g_graph_full) {
             CU(cudaStreamBeginCapture(g_s, cudaStreamCaptureModeThreadLocal));
             fast_block_launches(M, W, T, out_mode);
@@ -6046,8 +6118,7 @@ void forward(Model& M, const int* tok, int T, int pos0, bool all_logits, OutMode
     const int C = c.C;
     lend_check(M, pos0 + T);
     if ((g_fast || g_off) && T == 1 && dump.empty() && !g_prof && !g_rec && !g_trace && g_pop.empty() &&
-        g_img.at(pos0) < 0 &&
-        !g_lora_on) {
+        g_img.at(pos0) < 0 && !(g_lora_on && g_lora_slow)) {
         fast_token(M, tok[0], pos0, out_mode, logits_out, argmax_out);
         return;
     }
@@ -9805,6 +9876,7 @@ int main(int argc, char** argv) {
             if (g_lane == on) return;
             for (auto& G : g_fgraph)   // (the tokens' graphs hold a mode's launches)
                 if (G.exec) cudaGraphExecDestroy(G.exec), cudaGraphDestroy(G.graph), G.exec = nullptr, G.graph = nullptr;
+            g_fgraph_lgen = -1;
             g_lane = on;
         };
         const bool meas = drafting == "auto" && draft_choice < 0 && (drafter || g_lookup) && (spec_path() || lane_meas);
@@ -10575,7 +10647,7 @@ int main(int argc, char** argv) {
             g_cancel = 0;
             // (drafting for this request: spec=1 asks for none; the prompt lookup's history its tokens; the Monitor's
             //  figures - STAT draft_acc / draft_off, DONE's kept and offered - this request's drafts)
-            const bool req_spec = spec_on && spec_key != 1 && !g_lora_on;   // (adapters: the plain path)
+            const bool req_spec = spec_on && spec_key != 1 && !(g_lora_on && (g_lora_nospec || g_lora_slow));   // (IK2_LORA_SPEC=0: adapters without)
             const int req_wmax = spec_key >= 2 ? std::min(spec_key, kBlockMax) : kBlockMax;
             const uint64_t kept0 = sctl.kept(), offered0 = sctl.offered();
             uint64_t req_rounds = 0;

@@ -38,10 +38,14 @@ const char* lora_unsupported();   // (ik2_main.cu: why this engine's layout does
 
 std::vector<LoraAdapter> g_adapters;
 bool g_lora_on = false;                      // the request being run selected adapters (and they are on the device)
+const bool g_lora_slow = getenv("IK2_LORA_FAST") && !std::atoi(getenv("IK2_LORA_FAST"));   // (=0: adapters on the plain path, as before)
+const bool g_lora_nospec = getenv("IK2_LORA_SPEC") && !std::atoi(getenv("IK2_LORA_SPEC"));   // (adapters: no drafting)
 std::string g_lora_built;                    // the set on the device (its canonical text), "" none
 std::vector<std::array<LoraDevSite, kLoraSites>> g_lora_dev;
 float *g_lora_u = nullptr, *g_lora_uf = nullptr;   // [rows][kLoraRMax]
 int g_lora_u_rows = 0;
+constexpr int kLoraWinRows = 8;   // (the token path's and a speculative window's rows: kBlockMax)
+int g_lora_gen = 0;   // bumped when the device set or the scratch moves: the token / window graphs with adapters re-recorded
 std::vector<void*> g_lora_allocs;
 
 int lora_in_dim(const Config& c, int s) { return s == 3 ? c.H * c.D : c.C; }
@@ -86,7 +90,69 @@ bool lora_rows(int T) {   // (the scratch for T rows)
     CU(cudaStreamSynchronize(g_s));
     if (g_lora_u) cudaFree(g_lora_u), cudaFree(g_lora_uf);
     g_lora_u = u, g_lora_uf = uf, g_lora_u_rows = T;
+    ++g_lora_gen;
     return true;
+}
+
+// ---- the resident token path and the speculative window (fast_token_launches / fast_block_launches): the same sites
+// from the paths' F32 inputs (x [T] rows of ldx), inside their CUDA graphs (recorded apart from the graphs without
+// adapters, again when g_lora_gen moves).  Their sums differ from the plain path's (FP16 inputs) in rounding only.
+__global__ void lora_down_x32_kernel(const float* __restrict__ x, int ldx, int in, const float* __restrict__ A, int R,
+                                     float* __restrict__ u) {
+    const int t = blockIdx.x;
+    const float* xr = x + (size_t) t * ldx;
+    const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31, nw = blockDim.x >> 5;
+    for (int j = warp; j < R; j += nw) {
+        const float* a = A + (size_t) j * in;
+        float s = 0.0f;
+        for (int k = lane; k < in; k += 32) s = fmaf(a[k], xr[k], s);
+        for (int o = 16; o; o >>= 1) s += __shfl_xor_sync(0xffffffffu, s, o);
+        if (!lane) u[(size_t) t * kLoraRMax + j] = s;
+    }
+}
+void lora_site32(const Config& c, int l, int s, const float* x, int ldx, int T, float* y, int ldy) {
+    if (!g_lora_on || T <= 0) return;
+    const LoraDevSite& d = g_lora_dev[l][s];
+    if (!d.R) return;
+    if (T > g_lora_u_rows) die("lora: the token path's scratch too small");   // (lora_activate sized it)
+    const int in = lora_in_dim(c, s), out = lora_out_dim(c, s);
+    lora_down_x32_kernel<<<T, 256, 0, g_s>>>(x, ldx, in, d.A, d.R, g_lora_u);
+    lora_up_kernel<<<dim3((out + 255) / 256, T), 256, 0, g_s>>>(g_lora_u, d.R, d.B, out, y, ldy);
+}
+void lora_ffn_down32(const Config& c, int l, const float* x, int T) {
+    if (!g_lora_on || T <= 0 || !g_lora_dev[l][4].R) return;
+    if (T > g_lora_u_rows) die("lora: the token path's scratch too small");
+    lora_down_x32_kernel<<<T, 256, 0, g_s>>>(x, c.C, c.C, g_lora_dev[l][4].A, g_lora_dev[l][4].R, g_lora_uf);
+}
+// one token: the experts' combine, the ffn site's up product onto it, the MoE's short conv (moe_combine_conv's
+// arithmetic with the adapter's term in the sum)
+__global__ void lora_moe_combine_conv_kernel(const float* __restrict__ y, const int* __restrict__ inv,
+                                             const float* __restrict__ wt, int K, int C, const float* __restrict__ u,
+                                             int R, const float* __restrict__ B, float* hist,
+                                             const float* __restrict__ w, const float* res, float* out) {
+    const int c = blockIdx.x * blockDim.x + threadIdx.x;
+    if (c >= C) return;
+    float a = 0.0f;
+    for (int k = 0; k < K; ++k) a += wt[k] * y[(size_t) inv[k] * C + c];
+    const float* b = B + (size_t) c * R;
+    float d = 0.0f;
+    for (int j = 0; j < R; ++j) d = fmaf(b[j], u[j], d);
+    a += d;
+    const float h0 = hist[c], h1 = hist[(size_t) C + c], h2 = hist[(size_t) 2 * C + c];
+    const float* wc = w + (size_t) c * 4;
+    float o = wc[0] * h0 + wc[1] * h1 + wc[2] * h2 + wc[3] * a;
+    if (res) o += res[c];
+    out[c] = o;
+    hist[c] = h1;
+    hist[(size_t) C + c] = h2;
+    hist[(size_t) 2 * C + c] = a;
+}
+bool lora_ffn_on(int l) { return g_lora_on && g_lora_dev[l][4].R; }
+void lora_moe_combine_conv(int C, int l, const float* y, const int* inv, const float* wt, int K, float* hist,
+                           const float* w, const float* res, float* out) {
+    const LoraDevSite& d = g_lora_dev[l][4];
+    lora_moe_combine_conv_kernel<<<(unsigned) ((C + 127) / 128), 128, 0, g_s>>>(y, inv, wt, K, C, g_lora_uf, d.R,
+                                                                                    d.B, hist, w, res, out);
 }
 
 // y [T] rows (ldy) += the selected set's site s of layer l over x16 [T][in] (the base projection's own FP16 input)
@@ -441,7 +507,9 @@ std::string lora_activate(const Config& c, const LoraSel& sel) {
                 d.R = R;
             }
         g_lora_built = sel.key;
+        ++g_lora_gen;
     }
+    if (!lora_rows(kLoraWinRows)) return "no VRAM for the adapters' scratch";
     g_lora_on = true;
     return "";
 }
