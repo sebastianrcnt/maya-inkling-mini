@@ -7875,7 +7875,9 @@ int main(int argc, char** argv) {
     }
     g_attn_mma = c.D == 128 && c.H / c.KV <= 8 ? (getenv("IK2_ATTN_MMA") ? std::atoi(getenv("IK2_ATTN_MMA")) : 1) : 0;
     g_mma_split = k::attn_decode_mma_blocks(c.KV);
-    if (getenv("IK2_ATTN_S8")) k::attn_decode_mma_set_s8(std::atoi(getenv("IK2_ATTN_S8")) != 0);   // (AMD: 0 = h4)
+    if (getenv("IK2_ATTN_S8")) k::attn_decode_mma_set_s8(std::atoi(getenv("IK2_ATTN_S8")) != 0);
+    if (getenv("IK2_ATTN_GQA")) k::attn_flash_set_gqa(std::atoi(getenv("IK2_ATTN_GQA")));
+    if (getenv("IK2_ATTN_PVH")) k::attn_flash_set_pvh(std::atoi(getenv("IK2_ATTN_PVH")) != 0);   // (the prompt's P V: F16 sums a key tile)   // (AMD: 0 = h4)
     if (getenv("IK2_ATTN_RDNA")) k::attn_decode_rdna_set(std::atoi(getenv("IK2_ATTN_RDNA")));   // (AMD RDNA 3 / 4: 1 = on)
     std::fprintf(stderr, "maya-ik2: one-token attention %d blocks a K/V head, FP8 dequant %s, RDNA kernel %d\n",
                  g_mma_split, k::attn_decode_mma_s8() ? "s8" : "h4",
@@ -11087,6 +11089,11 @@ int main(int argc, char** argv) {
                 (unsigned long long) ec_sum([](ExpertCache& e) { return e.hits; }),
                 (unsigned long long) ec_sum([](ExpertCache& e) { return e.misses; }),
                 ec_sum([](ExpertCache& e) { return e.bytes_up; }) / 1073741824.0);
+    if (g_prof)   // (IK2_PROF=1: the prompt's attention layers by phase)
+        for (int sl = 0; sl < 2; ++sl)
+            std::printf("profile %s layers: norm+residual %.2f s, projections+convs %.2f s, prep_qkv %.2f s, attention "
+                        "core %.2f s, gate+o-proj %.2f s\n", sl ? "sliding" : "full", g_pf.ph[sl][0], g_pf.ph[sl][1],
+                        g_pf.ph[sl][2], g_pf.ph[sl][3], g_pf.ph[sl][4]);
     if (g_lend.want >= 0 && getenv("IK2_LEND_WAIT") && std::atoi(getenv("IK2_LEND_WAIT"))) {   // (tests: the steady speed)
         const double tw = now();
         lend_grow(M, g_lend.want);

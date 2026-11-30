@@ -99,6 +99,11 @@ void attn_flash_fp8(const uint16_t* q16, int q_ld, const uint8_t* kc, const uint
                     int D, int Tq, int qpos0, float qk_scale, float v_inv_scale, const float* bias, int extent,
                     int window, const float* sink, float* out, int o_ld, float* scratch, size_t scratch_floats,
                     int n_split, cudaStream_t s);
+/// attn_flash_fp8's P V with FP16 accumulation, a key tile at a time (IK2_ATTN_PVH=1; Ampere and newer)
+void attn_flash_set_pvh(bool on);
+/// attn_flash_fp8 with a K / V head's tiles shared by its H / KV (= 3) heads in one block: 0 off, 1 the full layers
+/// (IK2_ATTN_GQA=1), 2 the sliding ones too
+void attn_flash_set_gqa(int mode);
 /// a split count for attn_flash_f16: Tq queries x H heads against up to nk keys on n_sm SMs
 int attn_flash_splits(int Tq, int H, int nk, int n_sm);
 /// Volta (sm_70): a prompt chunk's attention on a full layer (no window, no ring) on mma.m8n8k4 - q16 [Tq] rows of
