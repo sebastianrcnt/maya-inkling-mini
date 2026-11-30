@@ -147,7 +147,7 @@ struct Trainer::Impl {
     int *slot_tok, *inv, *tile_g, *tile_r0, *tile_r1;
     float *sg_s, *su_s, *sd_s, *wslot, *wc, *dw_slot, *dw;
     std::vector<int> h_slot_tok, h_inv;
-    std::vector<std::vector<int>> h_tg, h_t0, h_t1;   // per chunk
+    std::vector<std::vector<int>> h_tg, h_t0, h_t1, h_tx;   // per chunk (h_tx: (g, r0, r1) triples)
     // the backward's
     float *d_moe, *d_xf, *d_mc, *d_min, *d_msg, *d_rr, *d_araw, *d_og, *d_o, *d_gate, *d_qc, *d_kcl, *d_vn, *d_rc,
         *d_sink, *d_q, *d_kc, *d_vc, *d_r, *d_k, *d_v, *d_kd, *d_vd, *d_xs, *d_cin, *d_ins, *d_rlog, *d_lu;
@@ -187,6 +187,7 @@ struct Trainer::Impl {
         for (auto* p : grad_free) F(p);
         for (void* p : allocs) F(p);
         val_dev.clear(), val_host.clear(), pool_buf.clear(), grad.clear(), grad_free.clear(), allocs.clear();
+        qgemm_release();   // (the decoded weights of the fast GEMM path)
     }
     std::vector<void*> allocs;
     template <class X> X* A(size_t n) {
@@ -441,7 +442,7 @@ struct Trainer::Impl {
         MCU(cudaMemcpyAsync(sg_s, hsg.data(), (size_t) S * 4, cudaMemcpyHostToDevice, s));
         MCU(cudaMemcpyAsync(su_s, hsu.data(), (size_t) S * 4, cudaMemcpyHostToDevice, s));
         MCU(cudaMemcpyAsync(sd_s, hsd.data(), (size_t) S * 4, cudaMemcpyHostToDevice, s));
-        h_tg.clear(), h_t0.clear(), h_t1.clear();
+        h_tg.clear(), h_t0.clear(), h_t1.clear(), h_tx.clear();
         for (int s0 = 0; s0 < S; s0 += Sc) {
             const int n = std::min(Sc, S - s0);
             std::vector<int> g, t0, t1;
@@ -449,7 +450,9 @@ struct Trainer::Impl {
                 const int lo = std::max(start[e], s0), hi = std::min(start[e + 1], s0 + n);
                 for (int x = lo; x < hi; x += 64) g.push_back(e), t0.push_back(x - s0), t1.push_back(std::min(hi, x + 64) - s0);
             }
-            h_tg.push_back(g), h_t0.push_back(t0), h_t1.push_back(t1);
+            std::vector<int> tx;
+            for (size_t i = 0; i < g.size(); ++i) tx.push_back(g[i]), tx.push_back(t0[i]), tx.push_back(t1[i]);
+            h_tg.push_back(g), h_t0.push_back(t0), h_t1.push_back(t1), h_tx.push_back(std::move(tx));
         }
         // the route weight of each slot, and times down's scale
         scatter_inv_kernel<<<nb(S), 256, 0, s>>>(w, inv, S, wslot);
@@ -481,10 +484,10 @@ struct Trainer::Impl {
         if (recompute) return;   // (the backward needs the routing, not the experts' sum: conv4_bwd reads only dy)
         for (int s0 = 0, ci = 0; s0 < S; s0 += Sc, ++ci) {
             const int n = std::min(Sc, S - s0), nt = upload_tiles(ci);
-            qgemm_grouped(gu_mat(Ly), false, Ly.gu_base, tile_g, tile_r0, tile_r1, nt, xf, c.C, slot_tok + s0, gu,
+            qgemm_grouped_h(gu_mat(Ly), false, Ly.gu_base, tile_g, tile_r0, tile_r1, h_tx[ci], xf, c.C, slot_tok + s0, gu,
                           2 * c.F, nullptr, 0.0f, s);
             swiglu_fwd(gu, n, c.F, sg_s + s0, su_s + s0, c.gate_cap, c.up_cap, hbuf, s);
-            qgemm_grouped(dn_mat(Ly), false, Ly.dn_base, tile_g, tile_r0, tile_r1, nt, hbuf, c.F, nullptr, ybuf, c.C,
+            qgemm_grouped_h(dn_mat(Ly), false, Ly.dn_base, tile_g, tile_r0, tile_r1, h_tx[ci], hbuf, c.F, nullptr, ybuf, c.C,
                           wc + s0, 0.0f, s);
             slots_to_tokens(ybuf, inv, T, c.K, s0, n, c.C, moe, s);
         }
@@ -495,16 +498,16 @@ struct Trainer::Impl {
         zero(d_xf, TC, s);
         for (int s0 = 0, ci = 0; s0 < S; s0 += Sc, ++ci) {
             const int n = std::min(Sc, S - s0), nt = upload_tiles(ci);
-            qgemm_grouped(gu_mat(Ly), false, Ly.gu_base, tile_g, tile_r0, tile_r1, nt, xf, c.C, slot_tok + s0, gu,
+            qgemm_grouped_h(gu_mat(Ly), false, Ly.gu_base, tile_g, tile_r0, tile_r1, h_tx[ci], xf, c.C, slot_tok + s0, gu,
                           2 * c.F, nullptr, 0.0f, s);
             swiglu_fwd(gu, n, c.F, sg_s + s0, su_s + s0, c.gate_cap, c.up_cap, hbuf, s);
             // dh_u = sd (dout W_d) (the slot's token's row of dout); the route weight's gradient <dh_u, h>
-            qgemm_grouped(dn_mat(Ly), true, Ly.dn_base, tile_g, tile_r0, tile_r1, nt, d_moe, c.C, slot_tok + s0, dhu,
+            qgemm_grouped_h(dn_mat(Ly), true, Ly.dn_base, tile_g, tile_r0, tile_r1, h_tx[ci], d_moe, c.C, slot_tok + s0, dhu,
                           c.F, sd_s + s0, 0.0f, s);
             row_dot(dhu, hbuf, n, c.F, dw_slot + s0, s);
             row_scale(dhu, wslot + s0, n, c.F, s);
             swiglu_bwd(gu, n, c.F, sg_s + s0, su_s + s0, c.gate_cap, c.up_cap, dhu, dgu, s);
-            qgemm_grouped(gu_mat(Ly), true, Ly.gu_base, tile_g, tile_r0, tile_r1, nt, dgu, 2 * c.F, nullptr, ybuf,
+            qgemm_grouped_h(gu_mat(Ly), true, Ly.gu_base, tile_g, tile_r0, tile_r1, h_tx[ci], dgu, 2 * c.F, nullptr, ybuf,
                           c.C, nullptr, 0.0f, s);
             slots_to_tokens(ybuf, inv, T, c.K, s0, n, c.C, d_xf, s);
         }

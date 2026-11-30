@@ -8,6 +8,7 @@
 // short convs folded (residual and output scale inside, as the engine loads them); one sequence from position 0.
 #pragma once
 
+#include <vector>
 #include <cstddef>
 #include <cstdint>
 #include <cuda_runtime.h>
@@ -45,6 +46,12 @@ void qgemm(const QMat& W, bool trans, const float* A, int lda, const int* arow, 
 void qgemm_grouped(const QMat& W, bool trans, const uint8_t* const* base, const int* tile_g, const int* tile_r0,
                    const int* tile_r1, int n_tiles, const float* A, int lda, const int* arow, float* Cm, int ldc,
                    const float* alpha, float beta, cudaStream_t s);
+/// the same with the tiles also on the host (tiles_h: (g, r0, r1) triples, sorted by g): the decoded-copy path
+/// (IK2_TRAIN_QK, the default) needs them; qgemm_release frees its scratch (IK2_TRAIN_QSCRATCH_MB of decoded weights)
+void qgemm_grouped_h(const QMat& W, bool trans, const uint8_t* const* base, const int* tile_g, const int* tile_r0,
+                     const int* tile_r1, const std::vector<int>& tiles_h, const float* A, int lda, const int* arow,
+                     float* Cm, int ldc, const float* alpha, float beta, cudaStream_t s);
+void qgemm_release();
 /// host decode of one value of a matrix (tests)
 float qvalue_host(const QMat& m_host, int n, int k);
 

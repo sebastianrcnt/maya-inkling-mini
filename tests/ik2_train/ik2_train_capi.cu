@@ -76,8 +76,13 @@ void ik2t_qgemm(int type, unsigned long long p, unsigned long long d, int N, int
 void ik2t_qgemm_grouped(int type, int N, int K, int trans, unsigned long long base, unsigned long long tg,
                         unsigned long long t0, unsigned long long t1, int n_tiles, unsigned long long A, int lda,
                         unsigned long long arow, unsigned long long C, int ldc, unsigned long long alpha, float beta) {
-    qgemm_grouped(qm(type, 0, 0, N, K), trans != 0, P<const uint8_t* const>(base), P<int>(tg), P<int>(t0), P<int>(t1),
-                  n_tiles, P<float>(A), lda, P<int>(arow), P<float>(C), ldc, P<float>(alpha), beta, nullptr);
+    std::vector<int> g(n_tiles), a0(n_tiles), a1(n_tiles), tx;   // (the tiles on the host too, for the fast path)
+    cudaMemcpy(g.data(), P<int>(tg), n_tiles * 4, cudaMemcpyDeviceToHost);
+    cudaMemcpy(a0.data(), P<int>(t0), n_tiles * 4, cudaMemcpyDeviceToHost);
+    cudaMemcpy(a1.data(), P<int>(t1), n_tiles * 4, cudaMemcpyDeviceToHost);
+    for (int i = 0; i < n_tiles; ++i) tx.push_back(g[i]), tx.push_back(a0[i]), tx.push_back(a1[i]);
+    qgemm_grouped_h(qm(type, 0, 0, N, K), trans != 0, P<const uint8_t* const>(base), P<int>(tg), P<int>(t0), P<int>(t1),
+                    tx, P<float>(A), lda, P<int>(arow), P<float>(C), ldc, P<float>(alpha), beta, nullptr);
 }
 void ik2t_rms_fwd(unsigned long long x, unsigned long long w, int rows, int D, float eps, unsigned long long y) {
     rms_fwd(P<float>(x), P<float>(w), rows, D, eps, P<float>(y), nullptr);

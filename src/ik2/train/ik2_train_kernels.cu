@@ -391,6 +391,317 @@ __global__ __launch_bounds__(256) void qgemm_tc_kernel(int WN, int WK, const uin
                 }
         }
 }
+int qgemm_mode();
+
+// ---- the same tensor-core GEMM from decoded copies (IK2_TRAIN_QK=1, the default; 0: decoded on the fly as above).
+// The kernel above decodes each weight value once per 64-row tile and splits each A value once per 64-column tile;
+// here both are done once per call - A's rows split into BF16 hi / lo, the weights (the call's experts, a batch at a
+// time) decoded into BF16 hi (and lo where a value is not a BF16 number: an NVFP4 or BF16 weight is one, its lo 0 and
+// its hi-lo products left out) - and the GEMM reads them with cp.async, two stages, 64 x 128 tiles, 8 warps of 32 x 32.
+// Each output's sums are the kernel above's in its order (k-steps of 32, two m16n8k16 a step, lo hi + hi lo + hi hi):
+// the same bits.
+struct DevBuf {
+    void* p = nullptr;
+    size_t n = 0;
+};
+DevBuf g_qa, g_qb, g_qi;
+bool qbuf(DevBuf& b, size_t bytes) {
+    if (bytes <= b.n) return true;
+    if (b.p) cudaFree(b.p), b.p = nullptr, b.n = 0;
+    if (cudaMalloc(&b.p, bytes) != cudaSuccess) return cudaGetLastError(), false;
+    b.n = bytes;
+    return true;
+}
+__global__ void split_rows_kernel(const float* __restrict__ A, int lda, const int* __restrict__ arow, int K,
+                                  __nv_bfloat16* hi, __nv_bfloat16* lo) {
+    const int r = blockIdx.x;
+    const float* a = A + (size_t) (arow ? arow[r] : r) * lda;
+    for (int k = threadIdx.x; k < K; k += blockDim.x) {
+        __nv_bfloat16 h, l;
+        split_bf16(a[k], h, l);
+        hi[(size_t) r * K + k] = h;
+        if (lo) lo[(size_t) r * K + k] = l;
+    }
+}
+// 8 consecutive values c0 .. c0 + 7 (c0 a multiple of 8) of a row, as wval decodes them
+template <int TY>
+__device__ __forceinline__ void decode8(const uint8_t* rowp, const uint16_t* d, int row, int K, int c0, float* v) {
+    if constexpr (TY == kTNVFP4) {
+        const uint8_t* b = rowp + (c0 >> 6) * 36;
+        const int i = c0 & 63, sb = i >> 4, j0 = i & 15;   // (j0: 0 or 8 - the low or the high nibbles)
+        const float sc = ue4m3(b[sb]);
+        const uint32_t* q = (const uint32_t*) (b + 4 + sb * 8);   // (36-byte blocks: 4-byte aligned)
+        const uint32_t w[2] = {q[0], q[1]};
+#pragma unroll
+        for (int t = 0; t < 8; ++t) {
+            const uint32_t byte = (w[t >> 2] >> (8 * (t & 3))) & 0xFFu;
+            const uint32_t code = j0 ? byte >> 4 : byte & 0xFu;
+            const uint32_t m = code & 7u;
+            const float mag = m < 5u ? (float) m : m == 5u ? 6.0f : m == 6u ? 8.0f : 12.0f;
+            v[t] = (code & 8u ? -mag : mag) * sc;
+        }
+    } else if constexpr (TY == kTQ8_0) {
+        const uint8_t* b = rowp + (c0 >> 5) * 34;
+        const float sc = h2f_bits((uint16_t) (b[0] | (b[1] << 8)));
+#pragma unroll
+        for (int t = 0; t < 8; ++t) v[t] = sc * (float) (int8_t) b[2 + (c0 & 31) + t];
+    } else {
+#pragma unroll
+        for (int t = 0; t < 8; ++t) v[t] = wval<TY>(rowp, d, row, K, c0 + t);
+    }
+}
+// matrix j of the batch (the weight at base[ids[j]], or wp) decoded: out [j][Nout][Kd] (trans: W^T); 64 x 64 tiles
+// of W (rows r, columns c) a block, through shared memory when transposed
+template <int TY>
+__global__ __launch_bounds__(256) void dequant_bf16_kernel(const uint8_t* wp, const uint16_t* wd, size_t rb,
+                                                           const uint8_t* const* base, const int* ids, int WN, int WK,
+                                                           bool trans, __nv_bfloat16* hi, __nv_bfloat16* lo) {
+    __shared__ __nv_bfloat16 th[64][66], tl[64][66];
+    const int j = blockIdx.z;
+    const uint8_t* W = base ? base[ids[j]] : wp;
+    const size_t off = (size_t) j * WN * WK;
+    const int R0 = blockIdx.y * 64, C0 = blockIdx.x * 64;
+#pragma unroll
+    for (int h = 0; h < 2; ++h) {
+        const int q = threadIdx.x + 256 * h, rr = q >> 3, cc = (q & 7) * 8, r = R0 + rr, c = C0 + cc;
+        if (r >= WN || c >= WK) continue;
+        float v[8];
+        decode8<TY>(W + (size_t) r * rb, wd, r, WK, c, v);
+        __nv_bfloat16 hv[8], lv[8];
+#pragma unroll
+        for (int t = 0; t < 8; ++t) split_bf16(v[t], hv[t], lv[t]);
+        if (!trans) {
+            *(uint4*) (hi + off + (size_t) r * WK + c) = *(const uint4*) hv;
+            if (lo) *(uint4*) (lo + off + (size_t) r * WK + c) = *(const uint4*) lv;
+        } else {
+#pragma unroll
+            for (int t = 0; t < 8; ++t) th[cc + t][rr] = hv[t], tl[cc + t][rr] = lv[t];
+        }
+    }
+    if (!trans) return;
+    __syncthreads();
+    // out [c][r]: row c of W^T, 64 values of r
+    for (int q = threadIdx.x; q < 64 * 64; q += 256) {
+        const int cc = q >> 6, rr = q & 63, r = R0 + rr, c = C0 + cc;
+        if (r >= WN || c >= WK) continue;
+        hi[off + (size_t) c * WN + r] = th[cc][rr];
+        if (lo) lo[off + (size_t) c * WN + r] = tl[cc][rr];
+    }
+}
+__device__ __forceinline__ void cp16(void* dst, const void* src, bool ok) {
+    const unsigned d = (unsigned) __cvta_generic_to_shared(dst);
+    const int n = ok ? 16 : 0;
+    asm volatile("cp.async.cg.shared.global [%0], [%1], 16, %2;\n" ::"r"(d), "l"(src), "r"(n));
+}
+constexpr int QBN2 = 128;
+// tiles: tile_x[3 i .. 3 i + 2] = (the batch's matrix, r0, r1); none: 64-row tiles of M rows, matrix 0
+template <int NS, int NB>
+__global__ __launch_bounds__(256) void bgemm_kernel(int Nout, int Kd, const __nv_bfloat16* __restrict__ Ah,
+                                                    const __nv_bfloat16* __restrict__ Al,
+                                                    const __nv_bfloat16* __restrict__ Bh,
+                                                    const __nv_bfloat16* __restrict__ Bl, size_t bstride,
+                                                    const int* tile_x, int M, float* Cm, int ldc,
+                                                    const float* __restrict__ alpha, float beta) {
+    extern __shared__ __align__(16) unsigned char smem[];
+    constexpr int SA = NS * QBM * TPAD, SB = NB * QBN2 * TPAD, ST = SA + SB;   // (bf16 values a stage)
+    __nv_bfloat16* sm = (__nv_bfloat16*) smem;
+    int r0, r1, mj = 0;
+    if (tile_x) mj = tile_x[3 * blockIdx.x], r0 = tile_x[3 * blockIdx.x + 1], r1 = tile_x[3 * blockIdx.x + 2];
+    else r0 = blockIdx.x * QBM, r1 = min(M, r0 + QBM);
+    const int n0 = blockIdx.y * QBN2;
+    const __nv_bfloat16* Bsrc[2] = {Bh + (size_t) mj * bstride, NB == 2 ? Bl + (size_t) mj * bstride : nullptr};
+    const __nv_bfloat16* Asrc[2] = {Ah, Al};
+    const int tid = threadIdx.x, lane = tid & 31, warp = tid >> 5;
+    const int wm = (warp >> 2) * 32, wn = (warp & 3) * 32, g = lane >> 2, t4 = lane & 3;
+    auto load = [&](int st, int k0) {
+        __nv_bfloat16* sa = sm + (size_t) st * ST;
+        __nv_bfloat16* sb = sa + SA;
+        {
+            const int row = tid >> 2, c4 = tid & 3;
+            const bool ok = r0 + row < r1;
+            const size_t ro = (size_t) (ok ? r0 + row : r0) * Kd + k0 + c4 * 8;
+#pragma unroll
+            for (int s = 0; s < NS; ++s) cp16(sa + ((size_t) s * QBM + row) * TPAD + c4 * 8, Asrc[s] + ro, ok);
+        }
+#pragma unroll
+        for (int h = 0; h < 2; ++h) {
+            const int i = tid + 256 * h, row = i >> 2, c4 = i & 3;
+            const size_t ro = (size_t) (n0 + row) * Kd + k0 + c4 * 8;
+#pragma unroll
+            for (int s = 0; s < NB; ++s) cp16(sb + ((size_t) s * QBN2 + row) * TPAD + c4 * 8, Bsrc[s] + ro, true);
+        }
+        asm volatile("cp.async.commit_group;\n" ::);
+    };
+    float acc[2][4][4];
+#pragma unroll
+    for (int i = 0; i < 2; ++i)
+#pragma unroll
+        for (int j = 0; j < 4; ++j)
+#pragma unroll
+            for (int q = 0; q < 4; ++q) acc[i][j][q] = 0.0f;
+    const int nk = Kd / QBK;
+    load(0, 0);
+    for (int kt = 0; kt < nk; ++kt) {
+        if (kt + 1 < nk) {
+            load((kt + 1) & 1, (kt + 1) * QBK);
+            asm volatile("cp.async.wait_group 1;\n" ::);
+        } else {
+            asm volatile("cp.async.wait_group 0;\n" ::);
+        }
+        __syncthreads();
+        const __nv_bfloat16* sa = sm + (size_t) (kt & 1) * ST;
+        const __nv_bfloat16* sb = sa + SA;
+#pragma unroll
+        for (int ks = 0; ks < QBK; ks += 16) {
+            uint32_t af[NS][2][4], bf[NB][4][2];
+#pragma unroll
+            for (int s = 0; s < NS; ++s)
+#pragma unroll
+                for (int mt = 0; mt < 2; ++mt) {
+                    const __nv_bfloat16* a0 = sa + ((size_t) s * QBM + wm + mt * 16 + g) * TPAD + ks + 2 * t4;
+                    af[s][mt][0] = *(const uint32_t*) a0;
+                    af[s][mt][1] = *(const uint32_t*) (a0 + 8 * TPAD);
+                    af[s][mt][2] = *(const uint32_t*) (a0 + 8);
+                    af[s][mt][3] = *(const uint32_t*) (a0 + 8 * TPAD + 8);
+                }
+#pragma unroll
+            for (int s = 0; s < NB; ++s)
+#pragma unroll
+                for (int nt = 0; nt < 4; ++nt) {
+                    const __nv_bfloat16* b0 = sb + ((size_t) s * QBN2 + wn + nt * 8 + g) * TPAD + ks + 2 * t4;
+                    bf[s][nt][0] = *(const uint32_t*) b0;
+                    bf[s][nt][1] = *(const uint32_t*) (b0 + 8);
+                }
+#pragma unroll
+            for (int mt = 0; mt < 2; ++mt)
+#pragma unroll
+                for (int nt = 0; nt < 4; ++nt) {
+                    if constexpr (NS == 2) {
+                        mma_bf16(acc[mt][nt], af[1][mt], bf[0][nt]);
+                        if constexpr (NB == 2) mma_bf16(acc[mt][nt], af[0][mt], bf[1][nt]);
+                    }
+                    mma_bf16(acc[mt][nt], af[0][mt], bf[0][nt]);
+                }
+        }
+        __syncthreads();
+    }
+#pragma unroll
+    for (int mt = 0; mt < 2; ++mt)
+#pragma unroll
+        for (int h = 0; h < 2; ++h) {
+            const int row = r0 + wm + mt * 16 + g + 8 * h;
+            if (row >= r1) continue;
+            const float al = alpha ? alpha[row] : 1.0f;
+#pragma unroll
+            for (int nt = 0; nt < 4; ++nt)
+#pragma unroll
+                for (int q = 0; q < 2; ++q) {
+                    const int col = n0 + wn + nt * 8 + 2 * t4 + q;
+                    float* c = Cm + (size_t) row * ldc + col;
+                    const float v = acc[mt][nt][2 * h + q] * al;
+                    *c = beta == 0.0f ? v : beta * *c + v;
+                }
+        }
+}
+template <int NS, int NB>
+void bgemm_launch(dim3 grid, int Nout, int Kd, const __nv_bfloat16* Ah, const __nv_bfloat16* Al,
+                  const __nv_bfloat16* Bh, const __nv_bfloat16* Bl, size_t bstride, const int* tx, int M, float* Cm,
+                  int ldc, const float* alpha, float beta, cudaStream_t s) {
+    const size_t sm = (size_t) 2 * (NS * QBM + NB * QBN2) * TPAD * 2;
+    static bool attr = false;
+    if (!attr) {
+        TCU(cudaFuncSetAttribute(bgemm_kernel<NS, NB>, cudaFuncAttributeMaxDynamicSharedMemorySize, (int) sm));
+        attr = true;
+    }
+    bgemm_kernel<NS, NB><<<grid, 256, sm, s>>>(Nout, Kd, Ah, Al, Bh, Bl, bstride, tx, M, Cm, ldc, alpha, beta);
+}
+size_t qk_scratch_bytes() {
+    static const size_t b = (getenv("IK2_TRAIN_QSCRATCH_MB") ? (size_t) std::atol(getenv("IK2_TRAIN_QSCRATCH_MB"))
+                                                             : (size_t) 384) << 20;
+    return b;
+}
+// the decoded-copy path; false: not taken (shapes, memory) - the caller runs the kernel above.  tiles: host (g, r0, r1)
+// triples sorted by g, or empty (dense: M rows, wp)
+bool qgemm_fast(const QMat& W, bool trans, const uint8_t* const* base, const std::vector<int>& tiles, int M,
+                const float* A, int lda, const int* arow, float* Cm, int ldc, const float* alpha, float beta,
+                cudaStream_t s) {
+    static const bool on = !(getenv("IK2_TRAIN_QK") && !std::atoi(getenv("IK2_TRAIN_QK")));
+    const int mode = qgemm_mode();
+    if (!on || mode == 0) return false;
+    const int Nout = trans ? W.K : W.N, Kd = trans ? W.N : W.K;
+    if (Nout % QBN2 || Kd % QBK) return false;
+    const int NS = mode == 1 ? 2 : 1;
+    const bool wlo = NS == 2 && W.type != kTNVFP4 && W.type != kTBF16;
+    const int NB = wlo ? 2 : 1;
+    int rows = M;
+    if (!tiles.empty()) {
+        rows = 0;
+        for (size_t i = 0; i < tiles.size(); i += 3) rows = std::max(rows, tiles[i + 2]);
+    }
+    if (rows <= 0) return true;
+    const size_t mat = (size_t) Nout * Kd;
+    const size_t per = mat * 2 * NB;
+    int G = tiles.empty() ? 1 : (int) std::max<size_t>(1, qk_scratch_bytes() / per);
+    if (!qbuf(g_qa, (size_t) rows * Kd * 2 * NS) || !qbuf(g_qb, per * (size_t) G)) return false;
+    auto* ah = (__nv_bfloat16*) g_qa.p;
+    auto* al = NS == 2 ? ah + (size_t) rows * Kd : nullptr;
+    split_rows_kernel<<<rows, 256, 0, s>>>(A, lda, arow, Kd, ah, al);
+    auto* bh = (__nv_bfloat16*) g_qb.p;
+    auto* bl = NB == 2 ? bh + mat * G : nullptr;
+    const size_t rb = row_bytes(W.type, W.K);
+    auto dequant = [&](const int* ids_d, int n) {
+        const dim3 dg((unsigned) ((W.K + 63) / 64), (unsigned) ((W.N + 63) / 64), (unsigned) n);
+#define DQ(TY) dequant_bf16_kernel<TY><<<dg, 256, 0, s>>>((const uint8_t*) W.p, W.d, rb, base, ids_d, W.N, W.K, trans, bh, bl)
+        switch (W.type) {
+            case kTF32: DQ(kTF32); break;
+            case kTF16: DQ(kTF16); break;
+            case kTBF16: DQ(kTBF16); break;
+            case kTQ8_0: DQ(kTQ8_0); break;
+            case kTNVFP4: DQ(kTNVFP4); break;
+            case kTQ8P: DQ(kTQ8P); break;
+            default: std::abort();
+        }
+#undef DQ
+    };
+    auto gemm = [&](const int* tx, int nt) {
+        const dim3 grid((unsigned) (tx ? nt : (rows + QBM - 1) / QBM), (unsigned) (Nout / QBN2));
+        if (NS == 2 && NB == 2) bgemm_launch<2, 2>(grid, Nout, Kd, ah, al, bh, bl, mat, tx, rows, Cm, ldc, alpha, beta, s);
+        else if (NS == 2) bgemm_launch<2, 1>(grid, Nout, Kd, ah, al, bh, bl, mat, tx, rows, Cm, ldc, alpha, beta, s);
+        else bgemm_launch<1, 1>(grid, Nout, Kd, ah, al, bh, bl, mat, tx, rows, Cm, ldc, alpha, beta, s);
+    };
+    if (tiles.empty()) {
+        dequant(nullptr, 1);
+        gemm(nullptr, 0);
+    } else {
+        // batches of up to G experts: their ids, then their tiles (the batch's index, r0, r1)
+        std::vector<int> buf;
+        size_t i = 0;
+        while (i < tiles.size()) {
+            std::vector<int> ids, tx;
+            size_t j = i;
+            while (j < tiles.size()) {
+                const int g = tiles[j];
+                if (ids.empty() || ids.back() != g) {
+                    if ((int) ids.size() == G) break;
+                    ids.push_back(g);
+                }
+                tx.push_back((int) ids.size() - 1), tx.push_back(tiles[j + 1]), tx.push_back(tiles[j + 2]);
+                j += 3;
+            }
+            buf.assign(ids.begin(), ids.end());
+            buf.insert(buf.end(), tx.begin(), tx.end());
+            if (!qbuf(g_qi, buf.size() * 4)) return false;   // (only the first batch can fail here: nothing written yet)
+            int* d = (int*) g_qi.p;
+            TCU(cudaMemcpyAsync(d, buf.data(), buf.size() * 4, cudaMemcpyHostToDevice, s));
+            dequant(d, (int) ids.size());
+            gemm(d + ids.size(), (int) tx.size() / 3);
+            if (j < tiles.size()) TCU(cudaStreamSynchronize(s));   // (buf and the scratch reused by the next batch)
+            i = j;
+        }
+    }
+    TCU(cudaGetLastError());
+    return true;
+}
 
 // IK2_TRAIN_GEMM: simt (the FP32 kernel: the reference), tc (the tensor cores, 3-term split: the default), bf16 (the
 // tensor cores, BF16 inputs)
@@ -1022,8 +1333,21 @@ float qvalue_host(const QMat& m, int n, int k) {
 void qgemm(const QMat& W, bool trans, const float* A, int lda, const int* arow, int M, float* Cm, int ldc,
            const float* alpha, float beta, cudaStream_t s) {
     if (M <= 0) return;
+    if (qgemm_fast(W, trans, nullptr, {}, M, A, lda, arow, Cm, ldc, alpha, beta, s)) return;
     if (trans) qgemm_launch<true>(W, nullptr, nullptr, nullptr, nullptr, 0, M, A, lda, arow, Cm, ldc, alpha, beta, s);
     else qgemm_launch<false>(W, nullptr, nullptr, nullptr, nullptr, 0, M, A, lda, arow, Cm, ldc, alpha, beta, s);
+}
+void qgemm_grouped_h(const QMat& W, bool trans, const uint8_t* const* base, const int* tile_g, const int* tile_r0,
+                     const int* tile_r1, const std::vector<int>& tiles_h, const float* A, int lda, const int* arow,
+                     float* Cm, int ldc, const float* alpha, float beta, cudaStream_t s) {
+    if (tiles_h.empty()) return;
+    if (qgemm_fast(W, trans, base, tiles_h, 0, A, lda, arow, Cm, ldc, alpha, beta, s)) return;
+    qgemm_grouped(W, trans, base, tile_g, tile_r0, tile_r1, (int) tiles_h.size() / 3, A, lda, arow, Cm, ldc, alpha,
+                  beta, s);
+}
+void qgemm_release() {
+    for (DevBuf* b : {&g_qa, &g_qb, &g_qi})
+        if (b->p) cudaFree(b->p), b->p = nullptr, b->n = 0;
 }
 void qgemm_grouped(const QMat& W, bool trans, const uint8_t* const* base, const int* tile_g, const int* tile_r0,
                    const int* tile_r1, int n_tiles, const float* A, int lda, const int* arow, float* Cm, int ldc,
