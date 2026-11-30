@@ -805,6 +805,53 @@ const float* Trainer::final_hidden() const { return p_->xo; }
 float* Trainer::adam_m() { return p_->Mo; }
 float* Trainer::adam_v() { return p_->Vo; }
 int& Trainer::adam_t() { return p_->t_step; }
+void Trainer::init_A_svd(int iters) {
+    Impl& I = *p_;
+    const TConfig& c = I.M.c;
+    const int r = I.lc.rank;
+    int mx = 0;
+    for (int si = 0; si < kLoraO + 1; ++si) mx = std::max({mx, I.site_in[si], I.site_out[si]});
+    float *X = nullptr, *Y = nullptr;
+    MCU(cudaMalloc(&X, (size_t) r * mx * 4));
+    MCU(cudaMalloc(&Y, (size_t) r * mx * 4));
+    std::vector<float> hx;
+    std::vector<double> d;
+    for (int l = 0; l < c.n_layer; ++l)
+        for (int si = 0; si <= kLoraO; ++si) {
+            const long a = I.site[l][si].a;
+            if (a < 0) continue;
+            const TLayer& Ly = I.M.L[l];
+            const QMat& W = si == kLoraQ ? Ly.wq : si == kLoraK ? Ly.wk : si == kLoraV ? Ly.wv : Ly.wo;
+            const int in = I.site_in[si], out = I.site_out[si];
+            hx.resize((size_t) r * in);
+            MCU(cudaMemcpy(hx.data(), I.P + a, hx.size() * 4, cudaMemcpyDeviceToHost));   // (the random start)
+            for (int it = 0; it < iters; ++it) {
+                MCU(cudaMemcpy(X, hx.data(), hx.size() * 4, cudaMemcpyHostToDevice));
+                qgemm(W, false, X, in, nullptr, r, Y, out, nullptr, 0.0f, I.s);   // Y = X W^T [r][out]
+                qgemm(W, true, Y, out, nullptr, r, X, in, nullptr, 0.0f, I.s);    // X = Y W   [r][in]
+                MCU(cudaMemcpyAsync(hx.data(), X, hx.size() * 4, cudaMemcpyDeviceToHost, I.s));
+                MCU(cudaStreamSynchronize(I.s));
+                // rows orthonormal (modified Gram-Schmidt, double)
+                d.assign(hx.begin(), hx.end());
+                for (int i = 0; i < r; ++i) {
+                    double* xi = d.data() + (size_t) i * in;
+                    for (int j = 0; j < i; ++j) {
+                        const double* xj = d.data() + (size_t) j * in;
+                        double dot = 0;
+                        for (int k = 0; k < in; ++k) dot += xi[k] * xj[k];
+                        for (int k = 0; k < in; ++k) xi[k] -= dot * xj[k];
+                    }
+                    double nn = 0;
+                    for (int k = 0; k < in; ++k) nn += xi[k] * xi[k];
+                    nn = nn > 0 ? 1.0 / std::sqrt(nn) : 0.0;
+                    for (int k = 0; k < in; ++k) xi[k] *= nn;
+                }
+                for (size_t k = 0; k < hx.size(); ++k) hx[k] = (float) d[k];
+            }
+            MCU(cudaMemcpy(I.P + a, hx.data(), hx.size() * 4, cudaMemcpyHostToDevice));
+        }
+    cudaFree(X), cudaFree(Y);
+}
 void Trainer::set_segments(const int* start) {
     Impl& I = *p_;
     if (!start) {

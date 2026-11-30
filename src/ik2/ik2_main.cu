@@ -9884,6 +9884,9 @@ int main(int argc, char** argv) {
                 std::printf("INFO ablate=1 ablate_default=%d\n", abl::dflt ? 1 : 0);
             // (LoRA adapters, ik2_lora.inc: LORA_LOAD / GEN adapters= - one GPU, one conversation at a time)
             std::printf("INFO lora=%d\n", n_gpu == 1 && g_par == 1 && !g_two.on ? 1 : 0);
+#ifdef IK2_TRAIN
+            std::printf("INFO train=%d\n", g_fast && !g_off && n_gpu == 1 && g_par == 1 && !g_two.on ? 1 : 0);
+#endif
             // (the split's GPU 1 was made current above without use_dev: back to GPU 0 - else the first request's
             //  launches met GPU 1's context, "invalid resource handle": two GPUs through the server since v1.1.74)
             if (g_two.on) CU(cudaSetDevice(0));
@@ -10396,6 +10399,10 @@ int main(int argc, char** argv) {
                 pop_dump();
                 break;
             }
+#ifdef IK2_TRAIN
+            // TRAIN_* (ik2_train_bridge.inc: LoRA steps between requests); any other line pauses a job first
+            if (train_command(M, cmd, in)) continue;
+#endif
             if (cmd == "VLEND" || cmd == "VRECLAIM") {
                 std::string err;
                 size_t lent = 0;

@@ -125,6 +125,10 @@ public:
     /// sum of the sequences' runs.  The caller's weights leave out each sequence's first token (it has no context).
     /// Null: one sequence (the default).  Kept for later runs.
     void set_segments(const int* start);
+    /// A of the q, k, v, o adapters: the top right singular vectors of the base weight (block power iteration with
+    /// the quantized GEMM, iters rounds; rows orthonormal), in place of the random draw - the ffn branch has no single
+    /// base weight and keeps its random A.  Call before training.
+    void init_A_svd(int iters = 4);
     float* adam_m();
     float* adam_v();
     int& adam_t();

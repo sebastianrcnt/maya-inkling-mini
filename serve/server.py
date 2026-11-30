@@ -3295,6 +3295,262 @@ class Service:
                 self._adapters_synced(eng)
         return ",".join(f"{n}:{v!r}" for n, v in sorted(out.items()) if v != 0.0)
 
+    # ---- LoRA training primitives in the serving engine (maya-ik2-train, INFO train=1; docs/SETTINGS.md "LoRA
+    # training").  Tinker-style: the training loop is the client's (tools/ik2_train_client.py); the server keeps named
+    # sessions and runs one primitive at a time on the engine - forward_backward, optim_step, a sampler sync, state
+    # save / load - each only while no request runs or waits (the FIFO taken without waiting), so a request waits at most
+    # one packed row of training.  The engine pauses a session by itself on any other line (its VRAM given back, the
+    # K / V cache it borrowed reclaimed).  Unused, nothing here runs.
+    def _train_dir(self) -> Path:
+        d = Path(os.environ.get("MAYA_TRAIN_DIR") or (Path(tempfile.gettempdir()) / "maya-train"))
+        d.mkdir(parents=True, exist_ok=True)
+        return d
+
+    def _train_file(self, name, suffix: str) -> Path:
+        """a file in the training directory: a bare name (no directories: the server writes only there)"""
+        if not isinstance(name, str) or not name or "/" in name or "\\" in name or name.startswith("."):
+            raise ValueError("file: a bare file name (it goes in the server's training directory)")
+        return self._train_dir() / (name if name.endswith(suffix) else name + suffix)
+
+    def _train_datum(self, ex) -> tuple[list[int], list[float]]:
+        """one datum -> (tokens, weights): weights[t] the loss's weight on predicting tokens[t] (weights[0] unused).
+        {"tokens": [...], "weights": [...]} as given; {"prompt_ids": [...], "completion_ids": [...]} (weight 1 on the
+        completion); {"messages": [..., assistant]} or {"prompt": text, "completion": text} rendered with the chat
+        template (weight 1 on the last assistant turn)."""
+        if not isinstance(ex, dict):
+            raise ValueError("data: each datum is an object")
+        if "tokens" in ex:
+            ids, w = ex.get("tokens"), ex.get("weights")
+            if w is None:
+                w = [0.0] + [1.0] * (len(ids) - 1) if isinstance(ids, list) else None
+            if not (isinstance(ids, list) and isinstance(w, list) and len(ids) == len(w) and
+                    all(isinstance(x, int) and not isinstance(x, bool) for x in ids) and
+                    all(isinstance(x, (int, float)) and not isinstance(x, bool) and math.isfinite(x) for x in w)):
+                raise ValueError("data: tokens (token ids) and weights (numbers), the same length")
+            return ids, [float(x) for x in w]
+        if "prompt_ids" in ex:
+            p, c = ex.get("prompt_ids"), ex.get("completion_ids")
+            if not (isinstance(p, list) and isinstance(c, list) and all(isinstance(x, int) for x in p + c)):
+                raise ValueError("data: prompt_ids and completion_ids are lists of token ids")
+            return p + c, [0.0] * len(p) + [1.0] * len(c)
+        msgs = ex.get("messages")
+        if msgs is None and isinstance(ex.get("prompt"), str) and isinstance(ex.get("completion"), str):
+            msgs = [{"role": "user", "content": ex["prompt"]}, {"role": "assistant", "content": ex["completion"]}]
+        if not (isinstance(msgs, list) and len(msgs) >= 2 and isinstance(msgs[-1], dict) and
+                msgs[-1].get("role") == "assistant"):
+            raise ValueError("data: a datum's messages end with the assistant's answer")
+        effort = ex.get("reasoning_effort", "none")
+        head, tools, kw = self.chat_prompt({"messages": msgs[:-1], "reasoning_effort": effort})
+        prompt = self.render_ids(head, tools, kw)
+        full_msgs, tools2, kw2 = self.chat_prompt({"messages": msgs, "reasoning_effort": effort})
+        full = self.render_ids(full_msgs, tools2, {**kw2, "add_generation_prompt": False})
+        n = 0
+        while n < min(len(prompt), len(full)) and prompt[n] == full[n]:
+            n += 1
+        n = max(1, n)
+        return full, [0.0] * n + [1.0] * (len(full) - n)
+
+    def _train_sessions(self) -> dict:
+        return self.__dict__.setdefault("train_sessions", {})
+
+    def _train_session(self, name: str) -> dict:
+        s = self._train_sessions().get(name)
+        if s is None:
+            raise KeyError(name)
+        return s
+
+    def _train_engine(self):
+        eng = self.engine
+        if (getattr(eng, "info", None) or {}).get("train") != 1 or not hasattr(eng, "command"):
+            raise ValueError("training: this engine does not train (maya-ik2-train with INFO train=1)")
+        return eng
+
+    def _train_cmd(self, line: str, expect: str, timeout: float = 3600) -> dict:
+        """one engine line, sent when no request runs or waits; its reply's key=value fields"""
+        eng = self._train_engine()
+        while self.fifo.waiting() or not self.fifo.acquire(blocking=False):
+            time.sleep(0.02)                                 # a request runs or waits: it goes first
+        try:
+            got = eng.command(line, expect, timeout=timeout)
+        finally:
+            self.fifo.release()
+        time.sleep(0.002)                                    # (a request that arrived meanwhile: its turn)
+        return {kv.split("=", 1)[0]: kv.split("=", 1)[1] for kv in got.split()[1:] if "=" in kv}
+
+    def train_create(self, req: dict) -> dict:
+        self._train_engine()
+        name = req.get("name")
+        if not isinstance(name, str) or not name or any(ch in name for ch in ":,= \t\n/@"):
+            raise ValueError("name: the session's name, without : , = / @ or spaces")
+        if name in self._train_sessions():
+            raise ValueError(f"a training session {name} exists (delete it first)")
+
+        def num(key, default, lo, hi, kind=float):
+            v = req.get(key, default)
+            if isinstance(v, bool) or not isinstance(v, (int, float)) or not lo <= v <= hi:
+                raise ValueError(f"{key}: a number in {lo} .. {hi}")
+            return kind(v)
+        rank = num("rank", 16, 1, 256, int)
+        alpha, max_len = num("alpha", rank, 1e-3, 1e4), num("max_len", 2048, 64, 32768, int)
+        sites = req.get("sites", "qkvof")
+        if isinstance(sites, list):
+            sites = "".join({"q": "q", "k": "k", "v": "v", "o": "o", "ffn": "f", "f": "f"}.get(s, "?") for s in sites)
+        if not isinstance(sites, str) or not sites or set(sites) - set("qkvof"):
+            raise ValueError("sites: any of q, k, v, o, ffn")
+        init = req.get("init", "random")
+        if init not in ("random", "svd"):
+            raise ValueError("init: random (A random, B zero) or svd (A the base weights' top singular vectors)")
+        train_a = req.get("train_a", True)
+        if not isinstance(train_a, bool):
+            raise ValueError("train_a: true (A and B trained) or false (A frozen, B trained)")
+        self._train_cmd(f"TRAIN_CREATE {name} rank={rank} alpha={alpha!r} sites={sites} train_a={int(train_a)} "
+                        f"init={init} max_len={max_len}", "TRAIN_OK", timeout=600)
+        self._train_sessions()[name] = {
+            "name": name, "rank": rank, "alpha": alpha, "sites": sites, "init": init, "train_a": train_a,
+            "max_len": max_len, "step": 0, "tokens_trained": 0, "last_loss": None, "created": time.time(),
+            "sampler": None, "_sampler_step": None, "_lock": threading.Lock()}
+        return self.train_status(name)
+
+    def train_forward_backward(self, name: str, req: dict, backward: bool = True) -> dict:
+        s = self._train_session(name)
+        data = req.get("data")
+        if not isinstance(data, list) or not data:
+            raise ValueError("data: a list of datums")
+        seqs = [self._train_datum(x) for x in data]
+        for ids, _ in seqs:
+            if len(ids) > s["max_len"]:
+                raise ValueError(f"a datum of {len(ids)} tokens: longer than the session's max_len {s['max_len']}")
+        # packed rows (first fit, longest first), one engine line a row: a request waits at most one row
+        order = sorted(range(len(seqs)), key=lambda i: -len(seqs[i][0]))
+        rows, fill = [], []
+        for i in order:
+            n = len(seqs[i][0])
+            r = next((r for r in range(len(rows)) if fill[r] + n <= s["max_len"]), None)
+            if r is None:
+                rows.append([]), fill.append(0)
+                r = len(rows) - 1
+            rows[r].append(i)
+            fill[r] += n
+        out = {"loss": 0.0, "weight": 0.0, "targets": 0, "tokens": 0, "rows": len(rows), "seconds": 0.0}
+        path = self._train_dir() / f".fb-{name}-{threading.get_ident()}.txt"
+        with s["_lock"]:
+            for row in rows:
+                path.write_text("".join(f"{','.join(map(str, seqs[i][0]))} {','.join(repr(w) for w in seqs[i][1])}\n"
+                                        for i in row))
+                f = self._train_cmd(f"TRAIN_FB {name} {path}" + ("" if backward else " backward=0"), "TRAIN_FB_OK")
+                out["loss"] += float(f["loss"])
+                out["weight"] += float(f["weight"])
+                out["targets"] += int(f["targets"])
+                out["tokens"] += int(f["tokens"])
+                out["seconds"] += float(f["s"])
+                out.update(T=int(f["T"]), vram_work=int(f["vram_work"]), vram_ckpt=int(f["vram_ckpt"]),
+                           lent=f["lent"] == "1")
+            path.unlink(missing_ok=True)
+        out["mean_loss"] = out["loss"] / out["weight"] if out["weight"] else None
+        if backward:
+            s["tokens_trained"] += out["tokens"]
+        s["last_loss"] = out["mean_loss"]
+        return out
+
+    def train_optim_step(self, name: str, req: dict) -> dict:
+        s = self._train_session(name)
+        keys = {"lr": "lr", "learning_rate": "lr", "beta1": "b1", "beta2": "b2", "eps": "eps", "weight_decay": "wd",
+                "grad_clip": "clip", "clip": "clip"}
+        args = []
+        for k, v in (req.get("adam") or req).items():
+            if k in keys:
+                if isinstance(v, bool) or not isinstance(v, (int, float)) or not math.isfinite(v) or v < 0:
+                    raise ValueError(f"{k}: a number >= 0")
+                args.append(f"{keys[k]}={float(v)!r}")
+        with s["_lock"]:
+            f = self._train_cmd(f"TRAIN_OPTIM {name} {' '.join(args)}".rstrip(), "TRAIN_OPTIM_OK")
+        s["step"] = int(f["step"])
+        return {"step": s["step"], "grad_norm": float(f["grad_norm"])}
+
+    def _train_export(self, s: dict, path: Path) -> None:
+        self._train_cmd(f"TRAIN_EXPORT {s['name']} {path}", "TRAIN_EXPORTED", timeout=600)
+
+    def _train_load_adapter(self, adapter: str, path: Path) -> None:
+        self.adapters = self.__dict__.setdefault("adapters", {})
+        if adapter in self.adapters:
+            self.adapter_unload({"name": adapter})
+        self.adapter_load({"name": adapter, "path": str(path)})
+
+    def train_sampler(self, name: str, req: dict) -> dict:
+        """the session's current weights as a loaded adapter (default "<name>-sampler"), for /v1/chat/completions
+        with adapters - re-exported only when the session stepped since"""
+        s = self._train_session(name)
+        adapter = req.get("adapter") or f"{name}-sampler"
+        with s["_lock"]:
+            if s["sampler"] != adapter or s["_sampler_step"] != s["step"]:
+                path = self._train_dir() / f".{adapter}.f32"
+                self._train_export(s, path)
+                self._train_load_adapter(adapter, path)
+                s["sampler"], s["_sampler_step"] = adapter, s["step"]
+        return {"adapter": adapter, "step": s["step"]}
+
+    def train_save_for_inference(self, name: str, req: dict) -> dict:
+        s = self._train_session(name)
+        path = self._train_file(req.get("file") or f"{name}-step{s['step']}", ".f32")
+        with s["_lock"]:
+            self._train_export(s, path)
+        out = {"path": str(path), "step": s["step"]}
+        if req.get("load"):
+            adapter = req.get("adapter") or name
+            self._train_load_adapter(adapter, path)
+            out["adapter"] = adapter
+        return out
+
+    def train_save_state(self, name: str, req: dict) -> dict:
+        s = self._train_session(name)
+        path = self._train_file(req.get("file") or f"{name}-step{s['step']}", ".state")
+        with s["_lock"]:
+            self._train_cmd(f"TRAIN_SAVE_STATE {name} {path}", "TRAIN_STATE_OK", timeout=600)
+        return {"path": str(path), "step": s["step"]}
+
+    def train_load_state(self, name: str, req: dict) -> dict:
+        s = self._train_session(name)
+        path = self._train_file(req.get("file"), ".state")
+        with s["_lock"]:
+            f = self._train_cmd(f"TRAIN_LOAD_STATE {name} {path}", "TRAIN_STATE_OK", timeout=600)
+        s["step"] = int(f["step"])
+        return {"path": str(path), "step": s["step"]}
+
+    def train_delete(self, name: str) -> dict:
+        s = self._train_session(name)
+        with s["_lock"]:
+            self._train_cmd(f"TRAIN_DELETE {name}", "TRAIN_DELETED", timeout=600)
+        self._train_sessions().pop(name, None)
+        if s["sampler"] and s["sampler"] in self.__dict__.get("adapters", {}):
+            self.adapter_unload({"name": s["sampler"]})
+        return {"name": name, "deleted": True}
+
+    def train_status(self, name: str) -> dict:
+        return {k: v for k, v in self._train_session(name).items() if not k.startswith("_")}
+
+    def train_list(self) -> dict:
+        return {"object": "list", "data": [self.train_status(n) for n in list(self._train_sessions())]}
+
+    def train_post(self, path: str, req: dict) -> dict:
+        """POST /v1/train/create, /v1/train/<name>/<op>"""
+        if path == "/v1/train/create":
+            return self.train_create(req)
+        parts = path[len("/v1/train/"):].split("/")
+        if len(parts) != 2:
+            raise KeyError(path)
+        name, op = parts
+        ops = {"forward_backward": lambda: self.train_forward_backward(name, req),
+               "forward": lambda: self.train_forward_backward(name, req, backward=False),
+               "optim_step": lambda: self.train_optim_step(name, req),
+               "sampler": lambda: self.train_sampler(name, req),
+               "save_for_inference": lambda: self.train_save_for_inference(name, req),
+               "save_state": lambda: self.train_save_state(name, req),
+               "load_state": lambda: self.train_load_state(name, req),
+               "delete": lambda: self.train_delete(name)}
+        if op not in ops:
+            raise KeyError(op)
+        return ops[op]()
+
     def check_request(self, req: dict) -> None:
         """A request's sampling fields and logit_bias, checked (a ValueError is the 400) and kept in the form the engine
         line takes, before anything is sent.  A logit_bias needs an engine that applies it (INFO logit_bias=1): an
@@ -7283,6 +7539,12 @@ def make_handler(svc: Service):
             elif path == "/v1/adapters":                 # the LoRA adapters loaded (docs/SETTINGS.md)
                 if self._authorized():
                     self._json(200, svc.adapters_list())
+            elif path == "/v1/train" or path.startswith("/v1/train/"):   # LoRA training sessions (docs/SETTINGS.md)
+                if self._authorized():
+                    try:
+                        self._json(200, svc.train_list() if path == "/v1/train" else svc.train_status(path[10:]))
+                    except KeyError:
+                        self._json(404, {"error": {"message": "no such training session"}})
             elif path == "/v1/strata/stream":
                 if self._authorized():
                     self._job_get()
@@ -7397,6 +7659,12 @@ def make_handler(svc: Service):
                     raise ValueError("the request body must be a JSON object")
                 if path == "/api/tokens":                    # the context meter: a prompt's size, nothing run
                     self._json(200, svc.count_tokens(req))
+                    return
+                if path.startswith("/v1/train/"):            # LoRA training primitives (docs/SETTINGS.md)
+                    try:
+                        self._json(200, svc.train_post(path, req))
+                    except KeyError:
+                        self._json(404, {"error": {"message": "no such training session or operation"}})
                     return
                 if path in ("/v1/adapters/load", "/v1/adapters/unload"):   # LoRA adapters (docs/SETTINGS.md)
                     self._json(200, svc.adapter_load(req) if path.endswith("load") and not path.endswith("unload")
