@@ -8344,6 +8344,7 @@ int main(int argc, char** argv) {
             const size_t tail = (per + g_lend_gran - 1) / g_lend_gran * g_lend_gran;
             const size_t bytes = (size_t) ctx * KD * (g_kv_fp8 ? 1 : 2);
             if (tail + g_lend_gran <= bytes) g_lend_tail = tail;
+            else if (bytes > 2 * g_lend_gran) g_lend_tail = (bytes - g_lend_gran) / g_lend_gran * g_lend_gran;   // (all but one granule a buffer: asked for more than there is)
         }
     }
 #endif
