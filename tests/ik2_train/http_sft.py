@@ -33,6 +33,8 @@ def main():
     prod = json.load(open(os.path.expanduser("~/ml/maya-ik2/deploy/ik2-mini-heretic-q4.json")))
     args = [("/models/" + a[7:]) if a.startswith("models/") else a for a in prod["args"]]
     env = dict(prod["env"], MAYA_GLM_VISION_LEND_MB="929", **(FAST if MODE == "fast" else {}))
+    for k in [k for k in env if k.startswith("IK2_SESSION_DISK")]:   # (never production's session files)
+        del env[k]
     for kv in os.environ.get("EXTRA_ENV", "").split():
         k, v = kv.split("=", 1)
         env[k] = v
