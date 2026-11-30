@@ -7,10 +7,17 @@
 #include "ik2_train.cuh"
 
 #include <memory>
+#include <stdexcept>
 #include <string>
 #include <vector>
 
 namespace ik2::train {
+
+/// the Trainer's buffers did not fit in VRAM (or pinned host memory): thrown by the constructor and by run(), which
+/// leave nothing allocated behind them - a serving engine reports it and goes on
+struct OutOfMemory : std::runtime_error {
+    using std::runtime_error::runtime_error;
+};
 
 struct TConfig {
     int n_layer = 0, C = 0, H = 0, KV = 0, D = 0, E = 0, K = 0, F = 0, window = 0, d_rel = 0, extent = 0,
@@ -111,6 +118,16 @@ public:
     /// clip by the global norm, then AdamW; step counts from 1
     void step(const AdamCfg& a);
     const TrainStats& stats() const { return st_; }
+    /// AdamW's state (device, n_params() each) and its step count: kept outside a Trainer between two of them (a
+    /// serving engine builds one for a few steps, then gives its memory back)
+    /// packed sequences: start [T] (host) the index of the first token of each token's own sequence (0 for the first
+    /// sequence's tokens) - attention, the short convs and the positions stay inside a sequence, so a packed run is the
+    /// sum of the sequences' runs.  The caller's weights leave out each sequence's first token (it has no context).
+    /// Null: one sequence (the default).  Kept for later runs.
+    void set_segments(const int* start);
+    float* adam_m();
+    float* adam_v();
+    int& adam_t();
     /// the final normed hidden [T][C] of the last run (device; tests)
     const float* final_hidden() const;
 

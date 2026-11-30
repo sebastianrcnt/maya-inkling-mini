@@ -332,32 +332,35 @@ __global__ void l2clip_bwd_kernel(const float* x, const float* scale, const floa
         dx[o + i] = acc ? dx[o + i] + r : r;
     }
 }
-__global__ void log_tau_kernel(int T, int pos0, float alpha, float n_floor, float* tau) {
+__global__ void log_tau_kernel(int T, int pos0, float alpha, float n_floor, float* tau, const int* seg) {
     const int t = blockIdx.x * blockDim.x + threadIdx.x;
-    if (t < T) tau[t] = 1.0f + alpha * logf(fmaxf(1.0f, (float) (pos0 + t + 1) / n_floor));
+    const int pos = seg ? t - seg[t] : pos0 + t;   // (packed: the position inside the token's own sequence)
+    if (t < T) tau[t] = 1.0f + alpha * logf(fmaxf(1.0f, (float) (pos + 1) / n_floor));
 }
 
-__global__ void conv4_fwd_kernel(const float* x, const float* w, const float* dyn, int heads, int T, int C, float* y) {
+__global__ void conv4_fwd_kernel(const float* x, const float* w, const float* dyn, int heads, int T, int C, float* y,
+                                 const int* seg) {
     const size_t i = (size_t) blockIdx.x * blockDim.x + threadIdx.x;
     if (i >= (size_t) T * C) return;
     const int t = (int) (i / C), c = (int) (i % C);
+    const int lo = seg ? seg[t] : 0;   // (packed sequences: no tap reaches into the sequence before)
     float a = 0.0f;
 #pragma unroll
     for (int j = 0; j < 4; ++j) {
         const int ts = t - 3 + j;
-        if (ts >= 0) a = fmaf(w[c * 4 + j], x[(size_t) ts * C + c], a);
+        if (ts >= lo) a = fmaf(w[c * 4 + j], x[(size_t) ts * C + c], a);
     }
     if (dyn) {
         const int h = c / (C / heads);
         const float* dr = dyn + (size_t) t * heads * 4 + h * 4;
 #pragma unroll
         for (int lag = 0; lag < 4; ++lag)
-            if (t - lag >= 0) a = fmaf(dr[lag], x[(size_t) (t - lag) * C + c], a);
+            if (t - lag >= lo) a = fmaf(dr[lag], x[(size_t) (t - lag) * C + c], a);
     }
     y[i] = a;
 }
 __global__ void conv4_bwd_dx_kernel(const float* w, const float* dyn, int heads, int T, int C, const float* dy,
-                                    float* dx, bool acc) {
+                                    float* dx, bool acc, const int* seg) {
     const size_t i = (size_t) blockIdx.x * blockDim.x + threadIdx.x;
     if (i >= (size_t) T * C) return;
     const int t = (int) (i / C), c = (int) (i % C);
@@ -365,26 +368,28 @@ __global__ void conv4_bwd_dx_kernel(const float* w, const float* dyn, int heads,
 #pragma unroll
     for (int j = 0; j < 4; ++j) {   // y[t'] used x[t] with t' - 3 + j = t
         const int tp = t + 3 - j;
-        if (tp < T) a = fmaf(w[c * 4 + j], dy[(size_t) tp * C + c], a);
+        if (tp < T && (!seg || t >= seg[tp])) a = fmaf(w[c * 4 + j], dy[(size_t) tp * C + c], a);
     }
     if (dyn) {
         const int h = c / (C / heads);
 #pragma unroll
         for (int lag = 0; lag < 4; ++lag) {
             const int tp = t + lag;
-            if (tp < T) a = fmaf(dyn[(size_t) tp * heads * 4 + h * 4 + lag], dy[(size_t) tp * C + c], a);
+            if (tp < T && (!seg || t >= seg[tp])) a = fmaf(dyn[(size_t) tp * heads * 4 + h * 4 + lag], dy[(size_t) tp * C + c], a);
         }
     }
     dx[i] = acc ? dx[i] + a : a;
 }
 // ddyn[t][h * 4 + lag] = sum_{c of head h} dy[t][c] x[t - lag][c]: a block a token, a warp an output
-__global__ void conv4_bwd_dyn_kernel(const float* x, const float* dy, int heads, int T, int C, float* ddyn) {
+__global__ void conv4_bwd_dyn_kernel(const float* x, const float* dy, int heads, int T, int C, float* ddyn,
+                                     const int* seg) {
     const int t = blockIdx.x, lane = threadIdx.x & 31, w = threadIdx.x >> 5, nw = blockDim.x >> 5;
+    const int lo = seg ? seg[t] : 0;
     const int ch = C / heads;
     for (int o = w; o < heads * 4; o += nw) {
         const int h = o / 4, lag = o % 4;
         float a = 0.0f;
-        if (t - lag >= 0)
+        if (t - lag >= lo)
             for (int c = lane; c < ch; c += 32)
                 a += dy[(size_t) t * C + h * ch + c] * x[(size_t) (t - lag) * C + h * ch + c];
         a = warp_sum(a);
@@ -554,6 +559,7 @@ __global__ void gate_blend_bwd_kernel(const float* x, const float* m, float* f, 
 struct ChunkRows {
     int t0, Tq, g, GQA, k0, nk, H, d_rel, extent, window;
     float qk_scale;
+    const int* seg;   // (packed sequences: [T] the first token of each token's own sequence, else null)
 };
 __global__ void attn_probs_kernel(ChunkRows cr, float* L, const float* r, const float* sink, const float* proj,
                                   float* psink) {
@@ -566,7 +572,7 @@ __global__ void attn_probs_kernel(ChunkRows cr, float* L, const float* r, const 
     for (int c = threadIdx.x; c < cr.nk; c += blockDim.x) {
         const int dist = t - (cr.k0 + c);
         float l = -INFINITY;
-        if (dist >= 0 && dist < cr.window) {
+        if (dist >= 0 && dist < cr.window && (!cr.seg || cr.k0 + c >= cr.seg[t])) {
             l = row[c] * cr.qk_scale;
             if (dist < cr.extent) {
                 const float* pr = proj + (size_t) dist * cr.d_rel;
@@ -874,19 +880,20 @@ void l2clip_bwd(const float* x, const float* scale, const float* dy, int rows, i
     const size_t thr = (size_t) rows * G * 32;
     if (thr) l2clip_bwd_kernel<<<nblk(thr), 256, 0, s>>>(x, scale, dy, rows, G, D, th, tau, dx, acc);
 }
-void log_tau(int T, int pos0, float alpha, float n_floor, float* tau, cudaStream_t s) {
-    if (T > 0) log_tau_kernel<<<nblk(T), 256, 0, s>>>(T, pos0, alpha, n_floor, tau);
+void log_tau(int T, int pos0, float alpha, float n_floor, float* tau, cudaStream_t s, const int* seg) {
+    if (T > 0) log_tau_kernel<<<nblk(T), 256, 0, s>>>(T, pos0, alpha, n_floor, tau, seg);
 }
-void conv4_fwd(const float* x, const float* w, const float* dyn, int heads, int T, int C, float* y, cudaStream_t s) {
+void conv4_fwd(const float* x, const float* w, const float* dyn, int heads, int T, int C, float* y, cudaStream_t s,
+               const int* seg) {
     const size_t n = (size_t) T * C;
-    if (n) conv4_fwd_kernel<<<nblk(n), 256, 0, s>>>(x, w, dyn, heads, T, C, y);
+    if (n) conv4_fwd_kernel<<<nblk(n), 256, 0, s>>>(x, w, dyn, heads, T, C, y, seg);
 }
 void conv4_bwd(const float* x, const float* w, const float* dyn, int heads, int T, int C, const float* dy, float* dx,
-               bool acc, float* ddyn, cudaStream_t s) {
+               bool acc, float* ddyn, cudaStream_t s, const int* seg) {
     const size_t n = (size_t) T * C;
     if (!n) return;
-    if (dx) conv4_bwd_dx_kernel<<<nblk(n), 256, 0, s>>>(w, dyn, heads, T, C, dy, dx, acc);
-    if (dyn && ddyn) conv4_bwd_dyn_kernel<<<T, 256, 0, s>>>(x, dy, heads, T, C, ddyn);
+    if (dx) conv4_bwd_dx_kernel<<<nblk(n), 256, 0, s>>>(w, dyn, heads, T, C, dy, dx, acc, seg);
+    if (dyn && ddyn) conv4_bwd_dyn_kernel<<<T, 256, 0, s>>>(x, dy, heads, T, C, ddyn, seg);
 }
 void attn_res_fwd(const StatePtrs& st, int n, const float* q, int nq, int T, int C, float eps, float* out,
                   cudaStream_t s) {
@@ -998,6 +1005,7 @@ ChunkRows chunk_rows(const AttnShape& a, int t0, int Tq, int g) {
     cr.k0 = a.window >= a.T ? 0 : std::max(0, t0 - a.window + 1);
     cr.nk = t0 + Tq - cr.k0;
     cr.H = a.H, cr.d_rel = a.d_rel, cr.extent = a.extent, cr.window = a.window, cr.qk_scale = a.qk_scale;
+    cr.seg = a.seg;
     return cr;
 }
 }   // namespace

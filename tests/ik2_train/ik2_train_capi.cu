@@ -321,6 +321,7 @@ long ik2t_trainer_off(void* t, int l, int site, int b) {
 float ik2t_trainer_run(void* t, unsigned long long h0, const int* target, const float* wt, int backward) {
     return ((Trainer*) t)->run(P<float>(h0), target, wt, backward != 0);
 }
+void ik2t_trainer_segments(void* t, const int* start) { ((Trainer*) t)->set_segments(start); }
 void ik2t_trainer_zero_grad(void* t) { ((Trainer*) t)->zero_grad(); }
 void ik2t_trainer_step(void* t, float lr, float b1, float b2, float eps, float wd, float max_norm) {
     AdamCfg a;

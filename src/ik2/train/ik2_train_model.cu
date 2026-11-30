@@ -25,6 +25,17 @@ namespace {
         }                                                                                                              \
     } while (0)
 
+// an allocation: out of memory is an OutOfMemory (the error cleared), anything else as MCU
+#define MALLOC(x)                                                                                                      \
+    do {                                                                                                               \
+        cudaError_t e_ = (x);                                                                                          \
+        if (e_ == cudaErrorMemoryAllocation) {                                                                         \
+            cudaGetLastError();                                                                                        \
+            throw OutOfMemory("ik2_train: out of memory");                                                             \
+        }                                                                                                              \
+        MCU(e_);                                                                                                       \
+    } while (0)
+
 double now_s() {
     return std::chrono::duration<double>(std::chrono::steady_clock::now().time_since_epoch()).count();
 }
@@ -53,7 +64,7 @@ __global__ void scatter_rows_kernel(const float* x, const int* rows, int R, int 
 
 template <class T> T* dmalloc(size_t n, size_t& total) {
     T* p = nullptr;
-    if (n) { MCU(cudaMalloc(&p, n * sizeof(T))); total += n * sizeof(T); }
+    if (n) { MALLOC(cudaMalloc(&p, n * sizeof(T))); total += n * sizeof(T); }
     return p;
 }
 
@@ -116,6 +127,8 @@ struct Trainer::Impl {
     float *xr, *xo, *zbuf, *dxoc, *d_xo, *d_xr, *hm, *hs, *htl, *hwt, *loss_d;
     int *hrows, *htgt;
     int max_tiles = 0;
+    int* seg_d = nullptr;   // packed sequences (set_segments): [T] each token's sequence start; null: one sequence
+    int* seg_buf = nullptr;
 
     Impl(const TModel& M_, const LoraCfg& lc_, const TrainOpts& o_, cudaStream_t s_) : M(M_), lc(lc_), o(o_), s(s_) {
         const TConfig& c = M.c;
@@ -125,10 +138,16 @@ struct Trainer::Impl {
         S = T * c.K;
         Sc = std::min(S, std::max(64, o.slot_chunk));
         build_graph();
-        build_lora();
-        alloc();
+        try {
+            build_lora();
+            alloc();
+        } catch (...) {
+            free_all();
+            throw;
+        }
     }
-    ~Impl() {
+    ~Impl() { free_all(); }
+    void free_all() {
         auto F = [](void* p) {
             if (p) cudaFree(p);
         };
@@ -139,6 +158,7 @@ struct Trainer::Impl {
         for (auto* p : grad) F(p);
         for (auto* p : grad_free) F(p);
         for (void* p : allocs) F(p);
+        val_dev.clear(), val_host.clear(), pool_buf.clear(), grad.clear(), grad_free.clear(), allocs.clear();
     }
     std::vector<void*> allocs;
     template <class X> X* A(size_t n) {
@@ -200,13 +220,12 @@ struct Trainer::Impl {
             }
         }
         size_t dummy = 0;
-        P = dmalloc<float>(std::max<size_t>(np, 1), dummy);
-        G = dmalloc<float>(std::max<size_t>(np, 1), dummy);
-        Mo = dmalloc<float>(std::max<size_t>(np, 1), dummy);
-        Vo = dmalloc<float>(std::max<size_t>(np, 1), dummy);
-        mask = dmalloc<uint8_t>(std::max<size_t>(np, 1), dummy);
-        sq = dmalloc<float>(1, dummy);
-        allocs.insert(allocs.end(), {P, G, Mo, Vo, mask, sq});
+        P = dmalloc<float>(std::max<size_t>(np, 1), dummy), allocs.push_back(P);
+        G = dmalloc<float>(std::max<size_t>(np, 1), dummy), allocs.push_back(G);
+        Mo = dmalloc<float>(std::max<size_t>(np, 1), dummy), allocs.push_back(Mo);
+        Vo = dmalloc<float>(std::max<size_t>(np, 1), dummy), allocs.push_back(Vo);
+        mask = dmalloc<uint8_t>(std::max<size_t>(np, 1), dummy), allocs.push_back(mask);
+        sq = dmalloc<float>(1, dummy), allocs.push_back(sq);
         work_bytes += dummy;
         // A ~ N(0, 1 / in) (a caller may overwrite it, e.g. with the base weight's top singular vectors), B = 0
         std::vector<float> hp(np, 0.0f);
@@ -277,14 +296,15 @@ struct Trainer::Impl {
         // the checkpoints
         if (o.ckpt_host) {
             val_host.assign(n_nodes, nullptr);
-            for (int i = 0; i < n_nodes; ++i) MCU(cudaMallocHost(&val_host[i], TC * 4));
+            for (int i = 0; i < n_nodes; ++i) MALLOC(cudaMallocHost(&val_host[i], TC * 4));
             const int P_ = std::max(4, o.ckpt_pool);
             pool_buf.resize(P_), pool_id.assign(P_, -1), pool_tick.assign(P_, 0);
-            for (auto& b : pool_buf) { MCU(cudaMalloc(&b, TC * 4)); ckpt_bytes += TC * 4; }
+            for (auto& b : pool_buf) b = nullptr;
+            for (auto& b : pool_buf) { MALLOC(cudaMalloc(&b, TC * 4)); ckpt_bytes += TC * 4; }
             slot_of.assign(n_nodes, -1);
         } else {
             val_dev.assign(n_nodes, nullptr);
-            for (int i = 0; i < n_nodes; ++i) { MCU(cudaMalloc(&val_dev[i], TC * 4)); ckpt_bytes += TC * 4; }
+            for (int i = 0; i < n_nodes; ++i) { MALLOC(cudaMalloc(&val_dev[i], TC * 4)); ckpt_bytes += TC * 4; }
         }
         grad.assign(n_nodes, nullptr);
     }
@@ -329,7 +349,7 @@ struct Trainer::Impl {
         if (id == 0) return nullptr;   // (the embedding: not trained)
         if (!grad[id]) {
             if (!grad_free.empty()) grad[id] = grad_free.back(), grad_free.pop_back();
-            else { MCU(cudaMalloc(&grad[id], TC * 4)); work_bytes += TC * 4; }
+            else { MALLOC(cudaMalloc(&grad[id], TC * 4)); work_bytes += TC * 4; }
             zero(grad[id], TC, s);
         }
         return grad[id];
@@ -458,7 +478,7 @@ struct Trainer::Impl {
     AttnShape ashape(const TLayer& Ly) const {
         const TConfig& c = M.c;
         return AttnShape{T, c.H, c.KV, c.D, c.d_rel, Ly.sliding ? c.extent_swa : c.extent,
-                         Ly.sliding ? c.window : (1 << 30), 1.0f / std::sqrt((float) c.D)};
+                         Ly.sliding ? c.window : (1 << 30), 1.0f / std::sqrt((float) c.D), seg_d};
     }
 
     // ---- a visit's forward: everything its backward needs stays in the work buffers; its output to `out`
@@ -537,10 +557,10 @@ struct Trainer::Impl {
             qgemm(Ly.wkdyn, false, p.xs3[1], C, nullptr, T, kd, c.KV * 4, nullptr, 0.0f, s);
             qgemm(Ly.wvdyn, false, p.xs3[2], C, nullptr, T, vd, c.KV * 4, nullptr, 0.0f, s);
         }
-        conv4_fwd(k, Ly.sc_k, Ly.sliding ? nullptr : kd, c.KV, T, KD, kc, s);
-        conv4_fwd(v, Ly.sc_v, Ly.sliding ? nullptr : vd, c.KV, T, KD, vc, s);
+        conv4_fwd(k, Ly.sc_k, Ly.sliding ? nullptr : kd, c.KV, T, KD, kc, s, seg_d);
+        conv4_fwd(v, Ly.sc_v, Ly.sliding ? nullptr : vd, c.KV, T, KD, vc, s, seg_d);
         const float* tp = nullptr;
-        if (!Ly.sliding) log_tau(T, 0, c.alpha, c.n_floor, tau, s), tp = tau;
+        if (!Ly.sliding) log_tau(T, 0, c.alpha, c.n_floor, tau, s, seg_d), tp = tau;
         l2clip_fwd(q, Ly.q_clip, T, c.H, c.D, c.qk_clip, tp, qc, s);
         l2clip_fwd(kc, nullptr, T, c.KV, c.D, c.qk_clip, nullptr, kcl, s);
         rms_fwd(vc, nullptr, T * c.KV, c.D, c.eps, vn, s);
@@ -549,7 +569,7 @@ struct Trainer::Impl {
         sig_gate_fwd(o_, gate, (size_t) T * HD, og, s);
         qgemm(Ly.wo, false, og, HD, nullptr, T, araw, C, nullptr, 0.0f, s);
         lora_f(l, kLoraO, og, HD, araw, C);
-        conv4_fwd(araw, Ly.sc_attn, nullptr, 0, T, C, a, s);
+        conv4_fwd(araw, Ly.sc_attn, nullptr, 0, T, C, a, s, seg_d);
         if (p.boundary) MCU(cudaMemcpyAsync(rr, a, TC * 4, cudaMemcpyDeviceToDevice, s));
         else add(p.hin, a, TC, rr, s);
         {
@@ -569,7 +589,7 @@ struct Trainer::Impl {
         rms_fwd(mc, Ly.ffn_norm, T, C, c.eps, xf, s);
         moe_fwd(vi, Ly, recompute, st);
         lora_f(l, kLoraFFN, xf, C, moe, C);
-        conv4_fwd(moe, Ly.sc_mlp, nullptr, 0, T, C, mm, s);
+        conv4_fwd(moe, Ly.sc_mlp, nullptr, 0, T, C, mm, s, seg_d);
         add(rr, mm, TC, out, s);
         if (!recompute) store(V.out);
     }
@@ -589,7 +609,7 @@ struct Trainer::Impl {
         for (size_t i = 0; i < V.bank.size(); ++i) g_bank[i] = gacc(V.bank[i]);
         // out = rr + conv(moe): the stream's gradient, and the MoE's
         MCU(cudaMemcpyAsync(d_rr, dout, TC * 4, cudaMemcpyDeviceToDevice, s));
-        conv4_bwd(moe, Ly.sc_mlp, nullptr, 0, T, C, dout, d_moe, false, nullptr, s);
+        conv4_bwd(moe, Ly.sc_mlp, nullptr, 0, T, C, dout, d_moe, false, nullptr, s, seg_d);
         moe_bwd(l, Ly);
         const float* mc = p.loop ? m_c : m_in;
         rms_bwd(mc, Ly.ffn_norm, d_xf, T, C, c.eps, d_mc, false, s);
@@ -612,7 +632,7 @@ struct Trainer::Impl {
         }
         // rr = (boundary ? 0 : h_in) + conv(araw)
         if (!p.boundary && g_in) acc(d_rr, TC, g_in, s);
-        conv4_bwd(araw, Ly.sc_attn, nullptr, 0, T, C, d_rr, d_araw, false, nullptr, s);
+        conv4_bwd(araw, Ly.sc_attn, nullptr, 0, T, C, d_rr, d_araw, false, nullptr, s, seg_d);
         qgemm(Ly.wo, true, d_araw, C, nullptr, T, d_og, HD, nullptr, 0.0f, s);
         lora_b(l, kLoraO, og, HD, d_araw, C, d_og, HD);
         sig_gate_bwd(o_, gate, d_og, (size_t) T * HD, d_o, d_gate, s);
@@ -623,8 +643,8 @@ struct Trainer::Impl {
         l2clip_bwd(kc, nullptr, d_kcl, T, c.KV, c.D, c.qk_clip, nullptr, d_kc, false, s);
         rms_bwd(vc, nullptr, d_vn, T * c.KV, c.D, c.eps, d_vc, false, s);
         l2clip_bwd(r, Ly.r_clip, d_rc, T, c.H, c.d_rel, c.rel_clip, tp, d_r, false, s);
-        conv4_bwd(k, Ly.sc_k, Ly.sliding ? nullptr : kd, c.KV, T, KD, d_kc, d_k, false, d_kd, s);
-        conv4_bwd(v, Ly.sc_v, Ly.sliding ? nullptr : vd, c.KV, T, KD, d_vc, d_v, false, d_vd, s);
+        conv4_bwd(k, Ly.sc_k, Ly.sliding ? nullptr : kd, c.KV, T, KD, d_kc, d_k, false, d_kd, s, seg_d);
+        conv4_bwd(v, Ly.sc_v, Ly.sliding ? nullptr : vd, c.KV, T, KD, d_vc, d_v, false, d_vd, s, seg_d);
         // the projections' data gradients into the normed inputs
         float* dx0 = d_xs;
         float* dx1 = p.one ? d_xs : d_xs + TC;
@@ -782,6 +802,20 @@ long Trainer::off_B(int l, int si) const { return p_->site[l][si].b; }
 int Trainer::site_in(int si) const { return p_->site_in[si]; }
 int Trainer::site_out(int si) const { return p_->site_out[si]; }
 const float* Trainer::final_hidden() const { return p_->xo; }
+float* Trainer::adam_m() { return p_->Mo; }
+float* Trainer::adam_v() { return p_->Vo; }
+int& Trainer::adam_t() { return p_->t_step; }
+void Trainer::set_segments(const int* start) {
+    Impl& I = *p_;
+    if (!start) {
+        I.seg_d = nullptr;
+        return;
+    }
+    if (!I.seg_buf) I.seg_buf = I.A<int>(I.T);
+    MCU(cudaMemcpyAsync(I.seg_buf, start, (size_t) I.T * 4, cudaMemcpyHostToDevice, I.s));
+    MCU(cudaStreamSynchronize(I.s));
+    I.seg_d = I.seg_buf;
+}
 float Trainer::run(const float* h0, const int* target, const float* wt, bool backward) {
     return p_->run(h0, target, wt, backward, st_);
 }

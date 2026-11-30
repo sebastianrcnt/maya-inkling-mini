@@ -57,13 +57,17 @@ void l2clip_fwd(const float* x, const float* scale, int rows, int G, int D, floa
 void l2clip_bwd(const float* x, const float* scale, const float* dy, int rows, int G, int D, float th,
                 const float* tau, float* dx, bool acc, cudaStream_t s);
 /// tau [T] = 1 + alpha ln max(1, (pos0 + t + 1) / n_floor) (a full layer's log scaling of q and r)
-void log_tau(int T, int pos0, float alpha, float n_floor, float* tau, cudaStream_t s);
+/// seg (packed sequences, below): the position is t - seg[t], pos0 unused
+void log_tau(int T, int pos0, float alpha, float n_floor, float* tau, cudaStream_t s, const int* seg = nullptr);
 /// the folded short conv of one sequence from position 0: y[t][c] = sum_j w[c][j] x[t - 3 + j][c]
 ///   (+ sum_lag dyn[t][h(c) 4 + lag] x[t - lag][c], h(c) = c / (C / heads), with dyn [T][heads * 4])
-void conv4_fwd(const float* x, const float* w, const float* dyn, int heads, int T, int C, float* y, cudaStream_t s);
+/// seg: packed sequences - seg [T] (device) the index of the first token of each token's own sequence; no tap, and
+/// no attention (AttnShape::seg), reaches past it.  Null: one sequence.
+void conv4_fwd(const float* x, const float* w, const float* dyn, int heads, int T, int C, float* y, cudaStream_t s,
+               const int* seg = nullptr);
 /// dx (acc or not) and, with dyn, ddyn [T][heads * 4] (written)
 void conv4_bwd(const float* x, const float* w, const float* dyn, int heads, int T, int C, const float* dy, float* dx,
-               bool acc, float* ddyn, cudaStream_t s);
+               bool acc, float* ddyn, cudaStream_t s, const int* seg = nullptr);
 /// the attention residual: states st[0..n) ([T][C] each), each RMS-normed without a weight (eps), p = softmax_i(q_j .
 /// s_i / sqrt(C)) for the nq queries q [nq][C]; out [nq][T][C] = sum_i p s_i.
 constexpr int kResMax = 12;
@@ -106,6 +110,7 @@ void loop_gate_bwd(const float* x, const float* m, const float* D, const float* 
 struct AttnShape {
     int T, H, KV, D, d_rel, extent, window;
     float qk_scale;
+    const int* seg = nullptr;   // (packed sequences: conv4_fwd's seg)
 };
 size_t attn_scratch(const AttnShape& a, int q_chunk);
 void attn_fwd(const AttnShape& a, const float* q, const float* k, const float* v, const float* r, const float* sink,
