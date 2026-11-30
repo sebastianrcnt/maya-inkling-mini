@@ -21,8 +21,14 @@ I32 = ctypes.c_int
 T_F32, T_F16, T_BF16, T_Q8_0, T_NVFP4, T_Q8P = 0, 1, 30, 8, 40, 1008
 
 
+# the GPU the tests run on, by UUID (IK2_GPU; never an index - the PCIe order is not fixed, and another card may be in
+# the box): CUDA sees only it, so the library's device 0 is that card
+GPU = os.environ.get("IK2_GPU", "GPU-92807059-a94b-5ed5-ad34-ad2eed0b9b46")
+os.environ.setdefault("CUDA_VISIBLE_DEVICES", GPU)
+
+
 def gpu_free_mib() -> int:
-    out = subprocess.run(["nvidia-smi", "--query-gpu=memory.free", "--format=csv,noheader,nounits"],
+    out = subprocess.run(["nvidia-smi", "-i", GPU, "--query-gpu=memory.free", "--format=csv,noheader,nounits"],
                          capture_output=True, text=True, check=True).stdout
     return int(out.strip().splitlines()[0])
 
