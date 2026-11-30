@@ -55,6 +55,9 @@ def engine(exe, args, env=None, stdin=None, timeout=1800):
            "-w", "/w"]
     for k, v in (env or {}).items():
         cmd += ["-e", f"{k}={v}"]
+    for i, a in enumerate(args):   # (--dump DIR: the engine writes into it, it does not make it)
+        if a == "--dump":
+            (WORK / pathlib.Path(args[i + 1]).name).mkdir(parents=True, exist_ok=True)
     cmd += [IMAGE, exe, "--model", f"/models/{MODEL}", "--ctx", str(CTX)] + args
     t0 = time.time()
     p = subprocess.run(cmd, input=stdin, capture_output=True, text=True, timeout=timeout)
@@ -213,9 +216,11 @@ def main():
     Ar = {k: rng.standard_normal((8, IN[k[1]])) / np.sqrt(IN[k[1]]) for k in At}
     Br = {k: 0.02 * rng.standard_normal((OUT[k[1]], 8)) for k in At}
     write_adapter(WORK / "rand.f32", Ar, Br, 8, 8.0)
-    sa, sb = 0.7, -0.5
-    Ac = {k: np.concatenate([At[k], Ar[k]]) for k in At}
-    Bc = {k: np.concatenate([sa * (at / rt) * Bt[k], sb * 1.0 * Br[k]], 1) for k in At}
+    # (scales powers of two: k * B is exact in F32 and float64 alike; the sum's columns in the engine's order -
+    #  sorted by name, r before t - so its up product adds in the same order: the same bits)
+    sa, sb = 0.5, -0.25
+    Ac = {k: np.concatenate([Ar[k], At[k]]) for k in At}
+    Bc = {k: np.concatenate([sb * 1.0 * Br[k], sa * (at / rt) * Bt[k]], 1) for k in At}
     write_adapter(WORK / "sum.f32", Ac, Bc, rt + 8, float(rt + 8))   # (alpha / rank = 1: the scales are in B)
     engine(new, ["--tokens", "@/t/seq.txt", "--gen", "0", "--dump", "/t/dump_stack",
                  "--lora", f"t=/t/trained.f32:{sa}", "--lora", f"r=/t/rand.f32:{sb}"])
@@ -223,7 +228,7 @@ def main():
                  "--lora", f"r=/t/rand.f32:{sb}", "--lora", f"t=/t/trained.f32:{sa}"])
     engine(new, ["--tokens", "@/t/seq.txt", "--gen", "0", "--dump", "/t/dump_sum", "--lora", "s=/t/sum.f32"])
     ls_, ls2, lsum = (logprobs(WORK / d, T) for d in ("dump_stack", "dump_stack2", "dump_sum"))
-    row("D stacked (0.7 t, -0.5 r) = their sum in one adapter", np.abs(ls_ - lsum).max() < 1e-4,
+    row("D stacked (0.5 t, -0.25 r) = their sum in one adapter (bytes)", ls_.tobytes() == lsum.tobytes(),
         f"max |d| {np.abs(ls_ - lsum).max():.1e}")
     row("D the order named does not matter (bytes)", ls_.tobytes() == ls2.tobytes(), "")
     row("D stacked differs from each alone", np.abs(ls_ - lt).max() > 1e-3, f"max |d| vs t alone {np.abs(ls_ - lt).max():.2f}")
@@ -231,9 +236,20 @@ def main():
     print("E  --serve: the prefix cache keyed by the adapter set", flush=True)
     o, _ = engine(new, ["--tokens", "@/t/seq.txt", "--gen", "24", "--lora", "t=/t/trained.f32"])
     cli_t = gen_tokens(o)
-    ids = ",".join(map(str, seq))
-    sin = (f"LORA_LOAD t /t/trained.f32\nLORA_LIST\nGEN 24 temperature=0 {ids}\nGEN 24 temperature=0 adapters=t:1 {ids}\n"
-           f"GEN 24 temperature=0 adapters=t:1 {ids}\nGEN 24 temperature=0 {ids}\nGEN 4 temperature=0 adapters=nope {ids}\n"
+    seq2 = seq + cli_t[:8]   # (a continuation: an identical prompt is never reused, base path included)
+    (WORK / "seq2.txt").write_text(",".join(map(str, seq2)))
+    o, _ = engine(new, ["--tokens", "@/t/seq2.txt", "--gen", "24", "--lora", "t=/t/trained.f32"])
+    cli_t2 = gen_tokens(o)
+    o, _ = engine(new, ["--tokens", "@/t/seq2.txt", "--gen", "24"])
+    cli_b2 = gen_tokens(o)
+    ids, ids2 = ",".join(map(str, seq)), ",".join(map(str, seq2))
+    sin = (f"LORA_LOAD t /t/trained.f32\nLORA_LIST\n"
+           f"GEN 24 temperature=0 {ids}\n"                 # 1 base
+           f"GEN 24 temperature=0 adapters=t:1 {ids}\n"    # 2 t after base
+           f"GEN 24 temperature=0 adapters=t:1 {ids2}\n"   # 3 t, a continuation of 2
+           f"GEN 24 temperature=0 {ids}\n"                 # 4 base after t
+           f"GEN 24 temperature=0 {ids2}\n"                # 5 base, a continuation of 4
+           f"GEN 4 temperature=0 adapters=nope {ids}\n"    # 6 an unknown adapter
            f"LORA_UNLOAD t\nLORA_LIST\nQUIT\n")
     o, tim["serve E"] = engine(new, ["--serve"], stdin=sin)
     reqs, cur = [], []
@@ -246,14 +262,18 @@ def main():
     lists = [ln for ln in o.splitlines() if ln.startswith("LORA_LIST")]
     row("E LORA_LOAD / LORA_LIST / LORA_UNLOAD", len(lists) == 2 and lists[0].startswith("LORA_LIST t:16:") and
         lists[1].strip() == "LORA_LIST", " | ".join(lists))
-    ok = len(reqs) == 5
-    row("E 5 answers (the last an error: no such adapter)", ok and "ERR no adapter named nope" in o, f"{len(reqs)}")
+    ok = len(reqs) == 6
+    row("E 6 answers (the last an error: no such adapter)", ok and "ERR no adapter named nope" in o, f"{len(reqs)}")
     if ok:
-        row("E base request = the CLI without an adapter", reqs[0][0] == outs["new"][:24], "")
-        row("E with t after base: read again (reused 0)", reqs[1][1] == 0, f"reused {reqs[1][1]}")
-        row("E with t = the CLI with t", reqs[1][0] == cli_t, "")
-        row("E with t again: its own prefix reused", reqs[2][1] > 0 and reqs[2][0] == cli_t, f"reused {reqs[2][1]}")
-        row("E base again after t: not t's prefix, the base answer", reqs[3][0] == reqs[0][0], f"reused {reqs[3][1]}")
+        row("E 1 base = the CLI without an adapter", reqs[0][0] == outs["new"][:24], f"reused {reqs[0][1]}")
+        row("E 2 t after base: read again, = the CLI with t", reqs[1][1] == 0 and reqs[1][0] == cli_t,
+            f"reused {reqs[1][1]}")
+        row("E 3 t continued: t's own prefix reused, = the CLI with t", reqs[2][1] > 0 and reqs[2][0] == cli_t2,
+            f"reused {reqs[2][1]}")
+        row("E 4 base after t: t's state not taken, the base answer", reqs[3][1] == 0 and reqs[3][0] == reqs[0][0],
+            f"reused {reqs[3][1]}")
+        row("E 5 base continued: base prefix reused, = the CLI", reqs[4][1] > 0 and reqs[4][0] == cli_b2,
+            f"reused {reqs[4][1]}")
 
     print("F  PEFT safetensors", flush=True)
     qkvo = {k: v for k, v in At.items() if k[1] != "ffn"}
