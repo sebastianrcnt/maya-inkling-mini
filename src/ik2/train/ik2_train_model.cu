@@ -12,6 +12,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <random>
+#include <stdexcept>
 
 namespace ik2::train {
 namespace {
@@ -261,9 +262,17 @@ struct Trainer::Impl {
         kc = A<float>((size_t) T * KD), vc = A<float>((size_t) T * KD), qc = A<float>((size_t) T * HD);
         kcl = A<float>((size_t) T * KD), vn = A<float>((size_t) T * KD), rc = A<float>((size_t) T * HR);
         tau = A<float>(T), o_ = A<float>((size_t) T * HD), og = A<float>((size_t) T * HD);
-        araw = A<float>(TC), a = A<float>(TC), rr = A<float>(TC), m_in = A<float>(TC), m_c = A<float>(TC);
-        xf = A<float>(TC), rlog = A<float>((size_t) T * c.E), w = A<float>(S), top = A<int>(S);
-        moe = A<float>(TC), mm = A<float>(TC), outs = A<float>(TC);
+        araw = A<float>(TC), rr = A<float>(TC);
+        rlog = A<float>((size_t) T * c.E), w = A<float>(S), top = A<int>(S);
+        // (buffers that are never live together share memory; one stream, everything in order.  fd: the forward's
+        //  attention-output-to-MoE values, dead once the visit's backward is past the MoE and its residual - then the
+        //  attention's backward values over them)
+        float* fd = A<float>(7 * TC);
+        a = fd, m_in = fd + TC, m_c = fd + 2 * TC, xf = fd + 3 * TC, moe = fd + 4 * TC, mm = fd + 5 * TC;
+        outs = fd + 6 * TC;
+        d_og = fd, d_o = fd + (size_t) T * HD, d_gate = fd + 2 * (size_t) T * HD, d_qc = fd + 3 * (size_t) T * HD;
+        d_q = fd + 4 * (size_t) T * HD;
+        if (5 * (size_t) T * HD > 7 * TC) throw std::runtime_error("ik2_train: the attention's gradients outgrow fd");
         for (int si = 0; si < kLoraSites; ++si) lu[si] = A<float>((size_t) T * lc.rank);
         gsc = A<float>(loop_gate_scratch(T, C, std::max(1, c.rank)));
         {
@@ -279,18 +288,22 @@ struct Trainer::Impl {
         tile_g = A<int>(max_tiles), tile_r0 = A<int>(max_tiles), tile_r1 = A<int>(max_tiles);
         sg_s = A<float>(S), su_s = A<float>(S), sd_s = A<float>(S), wslot = A<float>(S), wc = A<float>(S);
         dw_slot = A<float>(S), dw = A<float>(S);
-        d_moe = A<float>(TC), d_xf = A<float>(TC), d_mc = A<float>(TC), d_min = A<float>(TC), d_msg = A<float>(4 * TC);
-        d_rr = A<float>(TC), d_araw = A<float>(TC), d_og = A<float>((size_t) T * HD), d_o = A<float>((size_t) T * HD);
-        d_gate = A<float>((size_t) T * HD), d_qc = A<float>((size_t) T * HD), d_kcl = A<float>((size_t) T * KD);
+        // r6: the backward's MoE-side gradients (d_moe .. d_araw), then the input side's (d_xs and d_ins over the
+        // first three, dead by then; d_cin over the last three) - and before any visit's backward, the head's
+        float* r6 = A<float>(6 * TC);
+        d_moe = r6, d_xf = r6 + TC, d_mc = r6 + 2 * TC, d_min = r6 + 3 * TC, d_rr = r6 + 4 * TC, d_araw = r6 + 5 * TC;
+        d_xs = r6, d_ins = r6, d_cin = r6 + 3 * TC;
+        d_msg = A<float>(4 * TC);
+        d_kcl = A<float>((size_t) T * KD);
         d_vn = A<float>((size_t) T * KD), d_rc = A<float>((size_t) T * HR), d_sink = A<float>((size_t) T * c.H);
-        d_q = A<float>((size_t) T * HD), d_kc = A<float>((size_t) T * KD), d_vc = A<float>((size_t) T * KD);
+        d_kc = A<float>((size_t) T * KD), d_vc = A<float>((size_t) T * KD);
         d_r = A<float>((size_t) T * HR), d_k = A<float>((size_t) T * KD), d_v = A<float>((size_t) T * KD);
         d_kd = A<float>((size_t) T * c.KV * 4), d_vd = A<float>((size_t) T * c.KV * 4);
-        d_xs = A<float>(3 * TC), d_cin = A<float>(3 * TC), d_ins = A<float>(3 * TC);
         d_rlog = A<float>((size_t) T * c.E), d_lu = A<float>((size_t) T * lc.rank);
         const int Rc = std::min(T, o.head_rows), Vc = o.head_vocab;
-        xr = A<float>(TC), xo = A<float>(TC), zbuf = A<float>((size_t) Rc * Vc), dxoc = A<float>(TC);
-        d_xo = A<float>(TC), d_xr = A<float>(TC);
+        xr = r6, dxoc = r6 + TC, d_xo = r6 + 2 * TC, d_xr = r6 + 3 * TC;
+        xo = A<float>(TC);   // (its own: final_hidden() reads it after a step)
+        zbuf = A<float>((size_t) Rc * Vc);
         hm = A<float>(T), hs = A<float>(T), htl = A<float>(T), hwt = A<float>(T), loss_d = A<float>(1);
         hrows = A<int>(T), htgt = A<int>(T);
         // the checkpoints
