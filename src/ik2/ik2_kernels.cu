@@ -1619,10 +1619,12 @@ __global__ void attn_flash_combine_kernel(const float* __restrict__ o_part, cons
 // 88 KB of shared memory leave one block (4 warps) an SM.  Here a block is the group's GQ heads x kGqNQ x 16 queries:
 // warp w = head w / kGqNQ of the group, queries 16 (w % kGqNQ) ..; one raw buffer (the next tile's bytes requested
 // as soon as this one is FP16), each warp's bias rows for the next tile requested after its P V.  The numbers are
-// attn_flash's: the same tiles, the same order of the sums, the same partials (attn_flash_combine merges them).
-constexpr int kGqNQ = 3;   // query groups of 16 a block
+// attn_flash's: the same 64-query blocks, tiles, splits and order of the sums - the same partials, bit for bit
+// (attn_flash_combine merges them).  (No raw buffer in shared memory: a thread's share of the next tile's bytes waits
+// in its registers, 12 warps' bias rows take that room.)
+constexpr int kGqNQ = 4;   // query groups of 16 a block: attn_flash's 64 queries
 constexpr int gqa_smem(int GQ) {
-    return 2 * kFaBN * kFaLd * (int) sizeof(uint16_t) + kFaRaw + GQ * kGqNQ * 16 * kFaBld * (int) sizeof(float);
+    return 2 * kFaBN * kFaLd * (int) sizeof(uint16_t) + GQ * kGqNQ * 16 * kFaBld * (int) sizeof(float);
 }
 template <int GQ, bool PH>
 __global__ void __launch_bounds__(GQ * kGqNQ * 32, 1)
@@ -1634,11 +1636,10 @@ attn_flash_gqa_fp8_kernel(const uint16_t* __restrict__ q16, int q_ld, const uint
     extern __shared__ __align__(16) uint16_t fa_sm[];
     uint16_t* Ks = fa_sm;                            // [kBN][kFaLd]
     uint16_t* Vs = Ks + kBN * kFaLd;                 // [kBN][kFaLd]
-    uint8_t* Rs = (uint8_t*) (Vs + kBN * kFaLd);     // [kFaRaw]: the tile's K bytes, then its V bytes
     const int tid = threadIdx.x, warp = tid >> 5, lane = tid & 31, gr = lane >> 2, tq = lane & 3;
     const int g = blockIdx.y, split = blockIdx.z, KD = KV * kFaD;
     const int h = g * GQ + warp / kGqNQ;
-    float* Bw = (float*) (Rs + kFaRaw) + warp * 16 * kFaBld;   // this warp's [16][kFaBld]
+    float* Bw = (float*) (Vs + kBN * kFaLd) + warp * 16 * kFaBld;   // this warp's [16][kFaBld]
     const int i0 = blockIdx.x * kBM;
     const int i_last = min(Tq, i0 + kBM) - 1;
     const int k_hi = qpos0 + i_last + 1;
@@ -1670,15 +1671,19 @@ attn_flash_gqa_fp8_kernel(const uint16_t* __restrict__ q16, int q_ld, const uint
     const float sc = qk_scale * kLog2e;
     const int lo_a = qa - window + 1, lo_b = qb - window + 1;
 
+    // a thread's chunks c = tid + NT j of the tile's [kBN][kFaD] bytes (16 a chunk), of K and of V
+    constexpr int NC = (kBN * kFaD / 16 + NT - 1) / NT;
+    uint4 rk[NC], rv[NC];
     auto load_raw = [&](int kt) {
-        for (int c = tid; c < kBN * kFaD / 16; c += NT) {
-            const int row = c >> 3, col = (c & 7) * 16;
+#pragma unroll
+        for (int j = 0; j < NC; ++j) {
+            const int c = tid + NT * j, row = c >> 3, col = (c & 7) * 16;
             const int kp = kt + row;
-            const bool ok = kp < k_hi;
+            const bool ok = c < kBN * kFaD / 16 && kp < k_hi;
             const int pr = ok ? (kv_cap > 0 ? kp % kv_cap : kp) : 0;
             const size_t off = (size_t) pr * KD + (size_t) g * kFaD + col;
-            cp_async16(Rs + row * kFaD + col, kc + off, ok);
-            cp_async16(Rs + kBN * kFaD + row * kFaD + col, vc + off, ok);
+            rk[j] = ok ? __ldg((const uint4*) (kc + off)) : make_uint4(0u, 0u, 0u, 0u);
+            rv[j] = ok ? __ldg((const uint4*) (vc + off)) : make_uint4(0u, 0u, 0u, 0u);
         }
     };
     auto tile_any = [&](int kt) {
@@ -1707,17 +1712,19 @@ attn_flash_gqa_fp8_kernel(const uint16_t* __restrict__ q16, int q_ld, const uint
     for (int t = t0; t < t1; ++t) {
         const int kt = k_lo + t * kBN;
         cp_async_wait<0>();
-        __syncthreads();   // (this tile's bytes and bias rows are in; every warp is done with the last FP16 tile)
-        for (int c = tid; c < kBN * kFaD / 8; c += NT) {
-            const int row = c >> 4, col = (c & 15) * 8;
-            const uint2 k8 = *(const uint2*) (Rs + row * kFaD + col);
-            const uint2 v8 = *(const uint2*) (Rs + kBN * kFaD + row * kFaD + col);
-            *(uint4*) (Ks + row * kFaLd + col) = e4m3x8_h8(k8);
-            *(uint4*) (Vs + row * kFaLd + col) = e4m3x8_h8(v8);
+        __syncthreads();   // (this tile's bias rows are in; every warp is done with the last FP16 tile)
+#pragma unroll
+        for (int j = 0; j < NC; ++j) {
+            const int c = tid + NT * j, row = c >> 3, col = (c & 7) * 16;
+            if (c < kBN * kFaD / 16) {
+                *(uint4*) (Ks + row * kFaLd + col) = e4m3x8_h8(make_uint2(rk[j].x, rk[j].y));
+                *(uint4*) (Ks + row * kFaLd + col + 8) = e4m3x8_h8(make_uint2(rk[j].z, rk[j].w));
+                *(uint4*) (Vs + row * kFaLd + col) = e4m3x8_h8(make_uint2(rv[j].x, rv[j].y));
+                *(uint4*) (Vs + row * kFaLd + col + 8) = e4m3x8_h8(make_uint2(rv[j].z, rv[j].w));
+            }
         }
-        __syncthreads();   // (the FP16 tile; the raw buffer is free)
-        if (t + 1 < t1) load_raw(kt + kBN);
-        cp_async_commit();
+        __syncthreads();   // (the FP16 tile)
+        if (t + 1 < t1) load_raw(kt + kBN);   // (into the registers, while the tile is computed)
         const bool any = tile_any(kt), near = tile_near(kt);
         if (any) {
             float s[kBN / 8][4];
@@ -8837,16 +8844,7 @@ void attn_flash_fp8(const uint16_t* q16, int q_ld, const uint8_t* kc, const uint
 #ifndef MAYA_USE_HIP
     if (g_fa_gqa && arch_class() >= 80 && H == 3 * KV && (g_fa_gqa >= 2 || window >= (1 << 30))) {   // (the group's
         // heads a block, its own split count: the full layers (1), the sliding ones too (2) - there one head a block is faster)
-        static int n_sm = 0;
-        if (!n_sm) cudaDeviceGetAttribute(&n_sm, cudaDevAttrMultiProcessorCount, 0);
-        const int k_lo = window < (1 << 30) ? std::max(0, qpos0 - window + 1) : 0;
-        const int nk = qpos0 + Tq - k_lo;
-        const int blocks = (Tq + 16 * kGqNQ - 1) / (16 * kGqNQ) * KV;
-        const int want = (3 * n_sm + blocks - 1) / blocks;   // (about three waves of one block an SM)
-        const int most = std::max(1, (nk + 16 * kFaBN - 1) / (16 * kFaBN));
-        int ns = std::max(1, std::min({want, most, 16}));
-        ns = std::max(1, std::min<int>(ns, (int) (scratch_floats / per_split)));
-        ml_part = (float2*) (scratch + (size_t) ns * Tq * H * kFaD);
+        const int ns = n_split;   // (attn_flash's splits: the same partials)
         if (g_fa_pvh)
             attn_flash_gqa_launch<3, true>(q16, q_ld, kc, vc, kv_cap, H, KV, Tq, qpos0, qk_scale, bias, extent, window,
                                            ns, o_part, ml_part, s);
