@@ -3380,17 +3380,35 @@ class Service:
             raise ValueError("training: this engine does not train (maya-ik2-train with INFO train=1)")
         return eng
 
-    def _train_cmd(self, line: str, expect: str, timeout: float = 3600) -> dict:
-        """one engine line, sent when no request runs or waits; its reply's key=value fields"""
+    def _train_cmd(self, line: str, expect, timeout: float = 3600, preempt: bool = False) -> dict:
+        """one engine line, sent when no request runs or waits; its reply's key=value fields (and _reply: its first
+        word).  preempt: a request that starts waiting meanwhile stops it (TRAIN_PREEMPT - the engine answers
+        TRAIN_PREEMPTED at its next layer visit, nothing of the line kept; the caller sends it again)"""
         eng = self._train_engine()
         while self.fifo.waiting() or not self.fifo.acquire(blocking=False):
             time.sleep(0.02)                                 # a request runs or waits: it goes first
+        done = threading.Event()
+
+        def watch():                                         # (a request in line: the line stopped)
+            while not done.wait(0.01):
+                if self.fifo.waiting():
+                    try:
+                        eng.proc.stdin.write("TRAIN_PREEMPT\n")
+                        eng.proc.stdin.flush()
+                    except OSError:
+                        pass
+                    return
+        if preempt and os.environ.get("MAYA_TRAIN_PREEMPT", "1") != "0":
+            threading.Thread(target=watch, daemon=True).start()
         try:
             got = eng.command(line, expect, timeout=timeout)
         finally:
+            done.set()
             self.fifo.release()
         time.sleep(0.002)                                    # (a request that arrived meanwhile: its turn)
-        return {kv.split("=", 1)[0]: kv.split("=", 1)[1] for kv in got.split()[1:] if "=" in kv}
+        out = {kv.split("=", 1)[0]: kv.split("=", 1)[1] for kv in got.split()[1:] if "=" in kv}
+        out["_reply"] = got.split()[0]
+        return out
 
     def train_create(self, req: dict) -> dict:
         self._train_engine()
@@ -3452,7 +3470,13 @@ class Service:
             for row in rows:
                 path.write_text("".join(f"{','.join(map(str, seqs[i][0]))} {','.join(repr(w) for w in seqs[i][1])}\n"
                                         for i in row))
-                f = self._train_cmd(f"TRAIN_FB {name} {path}" + ("" if backward else " backward=0"), "TRAIN_FB_OK")
+                while True:   # (stopped by a request: the row again once it is through)
+                    f = self._train_cmd(f"TRAIN_FB {name} {path}" + ("" if backward else " backward=0"),
+                                        ("TRAIN_FB_OK", "TRAIN_PREEMPTED"), preempt=True)
+                    if f["_reply"] == "TRAIN_FB_OK":
+                        break
+                    out["preempted"] = out.get("preempted", 0) + 1
+                    out["seconds_lost"] = out.get("seconds_lost", 0.0) + float(f.get("s", 0))
                 out["loss"] += float(f["loss"])
                 out["weight"] += float(f["weight"])
                 out["targets"] += int(f["targets"])

@@ -1,6 +1,7 @@
 // tests/ik2_train/ik2_train_capi.cu - a C ABI over src/ik2/train for the Python tests (ctypes): device memory, every
 // op's forward and backward, and a Trainer over a model whose weights the test builds.  Test-only: maya-ik2 does not
 // link it.  Pointers cross as integers (device addresses); host arrays as host pointers.
+#include <limits>
 #include "ik2_train.cuh"
 #include "ik2_train_model.cuh"
 
@@ -320,8 +321,13 @@ long ik2t_trainer_off(void* t, int l, int site, int b) {
     return b ? ((Trainer*) t)->off_B(l, site) : ((Trainer*) t)->off_A(l, site);
 }
 float ik2t_trainer_run(void* t, unsigned long long h0, const int* target, const float* wt, int backward) {
-    return ((Trainer*) t)->run(P<float>(h0), target, wt, backward != 0);
+    try {
+        return ((Trainer*) t)->run(P<float>(h0), target, wt, backward != 0);
+    } catch (const ik2::train::Preempted&) {
+        return std::numeric_limits<float>::quiet_NaN();
+    }
 }
+void ik2t_trainer_cancel_at(void* t, int n) { ((Trainer*) t)->cancel_at(n); }
 void ik2t_trainer_segments(void* t, const int* start) { ((Trainer*) t)->set_segments(start); }
 void ik2t_trainer_zero_grad(void* t) { ((Trainer*) t)->zero_grad(); }
 void ik2t_trainer_step(void* t, float lr, float b1, float b2, float eps, float wd, float max_norm) {

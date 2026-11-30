@@ -6,6 +6,7 @@
 
 #include "ik2_train.cuh"
 
+#include <atomic>
 #include <memory>
 #include <stdexcept>
 #include <string>
@@ -18,6 +19,14 @@ namespace ik2::train {
 struct OutOfMemory : std::runtime_error {
     using std::runtime_error::runtime_error;
 };
+/// run() stopped between two visits because TrainOpts::cancel was set (a request waits): nothing of the step is kept -
+/// the parameter gradients it had added to are the caller's to restore; the Trainer is ready for another run
+struct Preempted : std::runtime_error {
+    using std::runtime_error::runtime_error;
+};
+/// the pinned host blocks the Trainers' host checkpoints were in, kept for the next Trainer (cudaMallocHost /
+/// cudaFreeHost of a few GB take seconds); pinned_trim gives them back
+void pinned_trim();
 
 struct TConfig {
     int n_layer = 0, C = 0, H = 0, KV = 0, D = 0, E = 0, K = 0, F = 0, window = 0, d_rel = 0, extent = 0,
@@ -80,6 +89,8 @@ struct TrainOpts {
     int head_rows = 512, head_vocab = 8192;   // the head's chunks
     bool ckpt_host = false;    // the visits' checkpoints in pinned host memory (else VRAM)
     int ckpt_pool = 12;        // ... and this many of them in VRAM at once
+    const std::atomic<int>* cancel = nullptr;   // set: run() throws Preempted at the next visit
+    int cancel_at = -1;        // (tests: Preempted at this check of the next run, as if cancel were set there)
 };
 
 struct AdamCfg {
@@ -133,6 +144,7 @@ public:
     float* adam_v();
     int& adam_t();
     /// the final normed hidden [T][C] of the last run (device; tests)
+    void cancel_at(int n);   // (tests: TrainOpts::cancel_at)
     const float* final_hidden() const;
 
 private:

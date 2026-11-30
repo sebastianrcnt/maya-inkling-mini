@@ -12,6 +12,8 @@
 #include <cstdlib>
 #include <cstring>
 #include <random>
+#include <map>
+#include <mutex>
 #include <stdexcept>
 
 namespace ik2::train {
@@ -63,6 +65,31 @@ __global__ void scatter_rows_kernel(const float* x, const int* rows, int R, int 
     if (i < (size_t) R * C) y[(size_t) rows[i / C] * C + i % C] += x[i];
 }
 
+// the pinned host cache (ik2_train_model.cuh: pinned_trim)
+std::mutex g_pin_m;
+std::multimap<size_t, void*> g_pin_free;
+cudaError_t pinned_take(float** p, size_t bytes) {
+    {
+        std::lock_guard<std::mutex> lk(g_pin_m);
+        auto it = g_pin_free.find(bytes);
+        if (it != g_pin_free.end()) {
+            *p = (float*) it->second;
+            g_pin_free.erase(it);
+            return cudaSuccess;
+        }
+    }
+    cudaError_t e = cudaMallocHost(p, bytes);
+    if (e != cudaSuccess) {   // (a cache of other sizes given back first, then again)
+        cudaGetLastError();
+        pinned_trim();
+        e = cudaMallocHost(p, bytes);
+    }
+    return e;
+}
+void pinned_give(void* p, size_t bytes) {
+    std::lock_guard<std::mutex> lk(g_pin_m);
+    g_pin_free.emplace(bytes, p);
+}
 template <class T> T* dmalloc(size_t n, size_t& total) {
     T* p = nullptr;
     if (n) { MALLOC(cudaMalloc(&p, n * sizeof(T))); total += n * sizeof(T); }
@@ -154,7 +181,7 @@ struct Trainer::Impl {
         };
         for (auto* p : val_dev) F(p);
         for (auto* p : val_host)
-            if (p) cudaFreeHost(p);
+            if (p) pinned_give(p, TC * 4);
         for (auto* p : pool_buf) F(p);
         for (auto* p : grad) F(p);
         for (auto* p : grad_free) F(p);
@@ -309,7 +336,7 @@ struct Trainer::Impl {
         // the checkpoints
         if (o.ckpt_host) {
             val_host.assign(n_nodes, nullptr);
-            for (int i = 0; i < n_nodes; ++i) MALLOC(cudaMallocHost(&val_host[i], TC * 4));
+            for (int i = 0; i < n_nodes; ++i) MALLOC(pinned_take(&val_host[i], TC * 4));
             const int P_ = std::max(4, o.ckpt_pool);
             pool_buf.resize(P_), pool_id.assign(P_, -1), pool_tick.assign(P_, 0);
             for (auto& b : pool_buf) b = nullptr;
@@ -773,7 +800,22 @@ struct Trainer::Impl {
         return loss;
     }
 
+    int n_checks = 0;
+    void check_cancel() {
+        if (o.cancel && o.cancel->load(std::memory_order_relaxed)) throw Preempted("ik2_train: preempted");
+        if (o.cancel_at >= 0 && n_checks++ == o.cancel_at) o.cancel_at = -1, throw Preempted("ik2_train: preempted");
+    }
     float run(const float* h0, const int* target, const float* wt_h, bool backward, TrainStats& st) {
+        n_checks = 0;
+        try {
+            return run_(h0, target, wt_h, backward, st);
+        } catch (const Preempted&) {
+            MCU(cudaStreamSynchronize(s));   // (the visit in flight finishes; its gradients dropped with the rest)
+            for (int i = 0; i < n_nodes; ++i) gdrop(i);
+            throw;
+        }
+    }
+    float run_(const float* h0, const int* target, const float* wt_h, bool backward, TrainStats& st) {
         st.pick_mismatch = 0;
         double t0 = now_s();
         {
@@ -781,7 +823,8 @@ struct Trainer::Impl {
             MCU(cudaMemcpyAsync(p0.back(), h0, TC * 4, cudaMemcpyDeviceToDevice, s));
             store(0);
         }
-        for (size_t vi = 0; vi < vis.size(); ++vi) fwd_visit((int) vi, false, st);
+        for (size_t vi = 0; vi < vis.size(); ++vi) check_cancel(), fwd_visit((int) vi, false, st);
+        check_cancel();
         MCU(cudaStreamSynchronize(s));
         double t1 = now_s();
         st.t_fwd = t1 - t0;
@@ -792,6 +835,7 @@ struct Trainer::Impl {
         if (backward) {
             for (int vi = (int) vis.size() - 1; vi >= 0; --vi) {
                 if (!grad[vis[vi].out]) continue;
+                check_cancel();
                 fwd_visit(vi, true, st);
                 bwd_visit(vi);
             }
@@ -804,6 +848,12 @@ struct Trainer::Impl {
     }
 };
 
+void pinned_trim() {
+    std::lock_guard<std::mutex> lk(g_pin_m);
+    for (auto& kv : g_pin_free) cudaFreeHost(kv.second);
+    g_pin_free.clear();
+}
+
 Trainer::Trainer(const TModel& M, const LoraCfg& lc, const TrainOpts& o, cudaStream_t s)
     : p_(new Impl(M, lc, o, s)) {}
 Trainer::~Trainer() = default;
@@ -815,6 +865,7 @@ long Trainer::off_B(int l, int si) const { return p_->site[l][si].b; }
 int Trainer::site_in(int si) const { return p_->site_in[si]; }
 int Trainer::site_out(int si) const { return p_->site_out[si]; }
 const float* Trainer::final_hidden() const { return p_->xo; }
+void Trainer::cancel_at(int n) { p_->o.cancel_at = n; }
 float* Trainer::adam_m() { return p_->Mo; }
 float* Trainer::adam_v() { return p_->Vo; }
 int& Trainer::adam_t() { return p_->t_step; }

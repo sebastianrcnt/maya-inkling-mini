@@ -223,9 +223,17 @@ size_t g_tlent_bytes = 0;
 tr::TModel g_tview;
 std::vector<const uint8_t**> g_tview_tabs;
 bool g_tview_ok = false;
+// preemption: the stdin thread sets it on TRAIN_PREEMPT (the server: a request waits) and clears it when it queues a
+// TRAIN_FB; the Trainer stops at its next visit (IK2_TRAIN_PREEMPT=0: never)
+std::atomic<int> g_train_cancel{0};
+const bool g_train_preempt_on = !(getenv("IK2_TRAIN_PREEMPT") && !std::atoi(getenv("IK2_TRAIN_PREEMPT")));
+float* g_tgbak = nullptr;   // (the resident session's parameter gradients before the line: restored when preempted)
+size_t g_tgbak_n = 0;
 
 // the resident session's memory back, its state on the host; "" or why the cache could not be reclaimed
 std::string train_pause() {
+    const double tp0 = now();
+    double tp1 = tp0;
     if (TrainJob* J = g_tres) {
         if (J->trn) {
             const size_t n = J->trn->n_params();
@@ -243,12 +251,18 @@ std::string train_pause() {
         J->T = 0;
         g_tres = nullptr;
     }
+    if (g_tgbak) cudaFree(g_tgbak), g_tgbak = nullptr, g_tgbak_n = 0;
     CU(cudaDeviceSynchronize());
+    tp1 = now();
+    const bool was_lent = g_tlent;
     if (g_tlent) {
         std::string err;
         if (!train_reclaim(err)) return "the K / V cache was not reclaimed: " + err;
         g_tlent = false;
     }
+    if (getenv("IK2_TRAIN_TIMING"))
+        std::fprintf(stderr, "NOTE train pause: trainer %.3f s, K / V back %.3f s (lent %d)\n", tp1 - tp0, now() - tp1,
+                     was_lent ? 1 : 0);
     return "";
 }
 
@@ -265,6 +279,7 @@ std::string train_resume(Model& M, TrainJob& J, int T) {
     tr::TrainOpts o;
     o.T = T;
     o.ckpt_host = !(getenv("IK2_TRAIN_CKPT") && std::string(getenv("IK2_TRAIN_CKPT")) == "vram");
+    if (g_train_preempt_on) o.cancel = &g_train_cancel;
     g_tres = &J;
     try {
         J.trn = std::make_unique<tr::Trainer>(g_tview, J.lc, o, g_s);
@@ -418,6 +433,15 @@ std::string train_fb(Model& M, std::istringstream& in) {
     if (std::string e = train_resume(M, J, T); !e.empty()) return e;
     const int C = M.c.C;
     const size_t rb = (size_t) C / k::block_values(M.embd_type) * k::block_bytes(M.embd_type);
+    const size_t np = J.trn->n_params();
+    if (backward && g_train_preempt_on) {   // (the gradients so far, restored if a request stops this line)
+        if (g_tgbak_n != np) {
+            if (g_tgbak) cudaFree(g_tgbak), g_tgbak = nullptr, g_tgbak_n = 0;
+            if (cudaMalloc(&g_tgbak, std::max<size_t>(np, 1) * 4) != cudaSuccess) cudaGetLastError(), g_tgbak = nullptr;
+            else g_tgbak_n = np;
+        }
+        if (g_tgbak) CU(cudaMemcpyAsync(g_tgbak, J.trn->grads(), np * 4, cudaMemcpyDeviceToDevice, g_s));
+    }
     double loss = 0, wsum = 0;
     int n_tgt = 0;
     std::vector<float> e((size_t) T * C), wt(T);
@@ -446,6 +470,16 @@ std::string train_fb(Model& M, std::istringstream& in) {
         try {
             J.trn->set_segments(seg.data());
             loss += J.trn->run(J.h0, target.data(), wt.data(), backward);
+        } catch (const tr::Preempted&) {
+            if (backward && !g_tgbak) {   // (no copy to go back to: the session's last paused state, as for OOM)
+                J.trn.reset();
+                train_pause();
+            } else if (backward) {
+                CU(cudaMemcpyAsync(J.trn->grads(), g_tgbak, np * 4, cudaMemcpyDeviceToDevice, g_s));
+                CU(cudaStreamSynchronize(g_s));
+            }
+            std::printf("TRAIN_PREEMPTED %s s=%.3f\n", J.name.c_str(), now() - t0);
+            return "";
         } catch (const tr::OutOfMemory&) {
             J.trn.reset();   // (this batch's gradient is lost with it: the session keeps its last paused state)
             const std::string pe = train_pause();
@@ -602,6 +636,7 @@ bool train_command(Model& M, const std::string& cmd, std::istringstream& in) {
         if (TrainJob* J = session(name)) {
             if (g_tres == J) e = train_pause();
             g_tjobs.erase(name);
+            if (g_tjobs.empty()) tr::pinned_trim();   // (no session left: the pinned host blocks back)
             if (e.empty()) std::printf("TRAIN_DELETED %s\n", name.c_str());
         }
     } else if (cmd == "TRAIN_PAUSE") {

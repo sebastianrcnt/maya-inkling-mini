@@ -10050,6 +10050,13 @@ int main(int argc, char** argv) {
                     if (busy) g_cancel = 1;
                     continue;
                 }
+#ifdef IK2_TRAIN
+                if (l == "TRAIN_PREEMPT") {   // (a request waits: the training line running stops at its next visit)
+                    g_train_cancel = 1;
+                    continue;
+                }
+                if (l.rfind("TRAIN_FB ", 0) == 0) g_train_cancel = 0;
+#endif
                 std::lock_guard<std::mutex> lk(in_m);
                 in_q.push_back(l);
                 in_cv.notify_one();
