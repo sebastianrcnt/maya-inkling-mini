@@ -422,12 +422,13 @@ bool qbuf(DevBuf& b, size_t bytes) {
     return true;
 }
 __global__ void split_rows_kernel(const float* __restrict__ A, int lda, const int* __restrict__ arow, int K,
-                                  __nv_bfloat16* hi, __nv_bfloat16* lo) {
+                                  __nv_bfloat16* hi, __nv_bfloat16* lo, const float* rscale = nullptr) {
     const int r = blockIdx.x;
     const float* a = A + (size_t) (arow ? arow[r] : r) * lda;
+    const float sc = rscale ? rscale[r] : 1.0f;
     for (int k = threadIdx.x; k < K; k += blockDim.x) {
         __nv_bfloat16 h, l;
-        split_bf16(a[k], h, l);
+        split_bf16(rscale ? a[k] * sc : a[k], h, l);
         hi[(size_t) r * K + k] = h;
         if (lo) lo[(size_t) r * K + k] = l;
     }
@@ -922,12 +923,83 @@ size_t qk_scratch_bytes() {
 }
 // the decoded-copy path; false: not taken (shapes, memory) - the caller runs the kernel above.  tiles: host (g, r0, r1)
 // triples sorted by g, or empty (dense: M rows, wp)
+
+// ---- fast mode (IK2_TRAIN_GEMM=bf16) and IK2_TRAIN_QCUBLAS (default 1): the experts' GEMMs by cuBLAS on decoded BF16
+// copies (a batch of experts decoded, then one BF16 GEMM an expert, FP32 accumulation); A's rows times alpha before
+// the cast.  Not the tc kernel's sums (the exact path never comes here)
+cublasHandle_t blas_tc() {
+    static cublasHandle_t h = nullptr;
+    if (!h) {
+        TCB(cublasCreate(&h));
+        TCB(cublasSetMathMode(h, CUBLAS_DEFAULT_MATH));
+    }
+    return h;
+}
+bool qgemm_cublas(const QMat& W, bool trans, const uint8_t* const* base, const std::vector<int>& tiles, int M,
+                  const float* A, int lda, const int* arow, float* Cm, int ldc, const float* alpha, float beta,
+                  cudaStream_t s) {
+    const int Nout = trans ? W.K : W.N, Kd = trans ? W.N : W.K;
+    // groups: (expert, first row, end row) from the tiles (sorted by expert, each expert's rows contiguous)
+    std::vector<int> gid, g0, g1;
+    if (tiles.empty()) gid.push_back(-1), g0.push_back(0), g1.push_back(M);
+    for (size_t i = 0; i < tiles.size(); i += 3) {
+        if (gid.empty() || gid.back() != tiles[i]) gid.push_back(tiles[i]), g0.push_back(tiles[i + 1]), g1.push_back(tiles[i + 2]);
+        else g0.back() = std::min(g0.back(), tiles[i + 1]), g1.back() = std::max(g1.back(), tiles[i + 2]);
+    }
+    int rows = 0;
+    for (int x : g1) rows = std::max(rows, x);
+    if (rows <= 0) return true;
+    const size_t mat = (size_t) Nout * Kd;
+    const int G = tiles.empty() ? 1 : (int) std::max<size_t>(1, qk_scratch_bytes() / (mat * 2));
+    if (!qbuf(g_qa, (size_t) rows * Kd * 2) || !qbuf(g_qb, mat * 2 * (size_t) G)) return false;
+    const int ng = (int) gid.size();
+    if (!tiles.empty() && !qbuf(g_qi, (size_t) ng * 4)) return false;
+    auto* ah = (__nv_bfloat16*) g_qa.p;
+    auto* bh = (__nv_bfloat16*) g_qb.p;
+    split_rows_kernel<<<rows, 256, 0, s>>>(A, lda, arow, Kd, ah, nullptr, alpha);
+    int* ids = nullptr;
+    if (!tiles.empty()) {
+        ids = (int*) g_qi.p;
+        TCU(cudaMemcpyAsync(ids, gid.data(), (size_t) ng * 4, cudaMemcpyHostToDevice, s));
+    }
+    const size_t rb = row_bytes(W.type, W.K);
+    cublasHandle_t h = blas_tc();
+    TCB(cublasSetStream(h, s));
+    const float one = 1.0f;
+    for (int b0 = 0; b0 < ng; b0 += G) {
+        const int n = std::min(G, ng - b0);
+        const dim3 dg((unsigned) ((W.K + 63) / 64), (unsigned) ((W.N + 63) / 64), (unsigned) n);
+#define DQ(TY) dequant_bf16_kernel<TY><<<dg, 256, 0, s>>>((const uint8_t*) W.p, W.d, rb, base, ids ? ids + b0 : nullptr, W.N, W.K, trans, bh, nullptr)
+        switch (W.type) {
+            case kTF32: DQ(kTF32); break;
+            case kTF16: DQ(kTF16); break;
+            case kTBF16: DQ(kTBF16); break;
+            case kTQ8_0: DQ(kTQ8_0); break;
+            case kTNVFP4: DQ(kTNVFP4); break;
+            case kTQ8P: DQ(kTQ8P); break;
+            default: std::abort();
+        }
+#undef DQ
+        for (int j = 0; j < n; ++j) {
+            const int r0 = g0[b0 + j], m = g1[b0 + j] - r0;
+            if (m <= 0) continue;
+            // row-major C [m][Nout] = A [m][Kd] B^T, B [Nout][Kd]: column-major C^T = B^T(op T) A^T
+            TCB(cublasGemmEx(h, CUBLAS_OP_T, CUBLAS_OP_N, Nout, m, Kd, &one, bh + (size_t) j * mat, CUDA_R_16BF, Kd,
+                             ah + (size_t) r0 * Kd, CUDA_R_16BF, Kd, &beta, Cm + (size_t) r0 * ldc, CUDA_R_32F, ldc,
+                             CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT_TENSOR_OP));
+        }
+    }
+    TCU(cudaGetLastError());
+    return true;
+}
 bool qgemm_fast(const QMat& W, bool trans, const uint8_t* const* base, const std::vector<int>& tiles, int M,
                 const float* A, int lda, const int* arow, float* Cm, int ldc, const float* alpha, float beta,
                 cudaStream_t s) {
     static const bool on = !(getenv("IK2_TRAIN_QK") && !std::atoi(getenv("IK2_TRAIN_QK")));
     const int mode = qgemm_mode();
     if (!on || mode == 0) return false;
+    static const bool cub = !(getenv("IK2_TRAIN_QCUBLAS") && !std::atoi(getenv("IK2_TRAIN_QCUBLAS")));
+    if (mode == 2 && cub) return qgemm_cublas(W, trans, base, tiles, M, A, lda, arow, Cm, ldc, alpha, beta, s);
     const int Nout = trans ? W.K : W.N, Kd = trans ? W.N : W.K;
     if (Nout % QBN2 || Kd % QBK) return false;
     const int NS = mode == 1 ? 2 : 1;

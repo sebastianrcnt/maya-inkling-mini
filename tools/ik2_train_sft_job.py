@@ -1,7 +1,9 @@
 """tools/ik2_train_sft_job.py - a realistic synthetic SFT job over the LoRA training API: about 1,400 QA pairs of about
-300 tokens on fictional places (generated from a seed; nothing real), rank 32, packed rows, several epochs.  Records
-the loss at every step, the held-out loss after each epoch and held-out exact-match accuracy (questions in a phrasing
-never trained on) before and after.  Numbers only.
+300 tokens on a few dozen fictional places (generated from a seed; nothing real), rank 32, packed rows, several epochs.
+Each answer states the fact asked first, then a paragraph of the place's other facts.  Held out: the same facts asked in
+a phrasing never trained on, scored by exact match of the fact in the reply.  Records the train loss at every step, the
+held-out loss every --eval-every steps and the held-out accuracy after each epoch.  Numbers only (--show prints a few
+synthetic replies).
 
     python tools/ik2_train_sft_job.py --url http://127.0.0.1:8199 --json out.json [--pairs 1400 --epochs 3]
 """
@@ -37,6 +39,7 @@ ATTR = {
     "year": (["In which year was {c} founded?", "When was {c} founded?"], "Tell me the founding year of {c}.",
              "{c} was founded in the year {v}."),
 }
+PREFIX = ["", "Quick question: ", "I was wondering, ", "For my notes: ", "Please answer briefly. "]
 
 
 def word(rng, n):
@@ -64,7 +67,8 @@ def answer(rng, f, k):
     extra = []
     for _ in range(4):
         rng.shuffle(rest)
-        extra += rest[:4] + [f"Travellers to {f['c']} often remark on its {rng.choice(['markets', 'harbours', 'hills', 'bridges', 'libraries', 'festivals'])} "
+        extra += rest[:4] + [f"Travellers to {f['c']} often remark on its "
+                             f"{rng.choice(['markets', 'harbours', 'hills', 'bridges', 'libraries', 'festivals'])} "
                              f"and on the {f['animal']}s that live along the {f['river']}."]
     return first + " " + " ".join(extra)
 
@@ -74,26 +78,27 @@ def main():
     ap.add_argument("--url", default="http://127.0.0.1:8199")
     ap.add_argument("--name", default="sft-job")
     ap.add_argument("--pairs", type=int, default=1400)
+    ap.add_argument("--places", type=int, default=20)
     ap.add_argument("--held", type=int, default=105)
     ap.add_argument("--epochs", type=int, default=3)
     ap.add_argument("--batch", type=int, default=16)
     ap.add_argument("--rank", type=int, default=32)
     ap.add_argument("--lr", type=float, default=2e-4)
     ap.add_argument("--max-len", type=int, default=4096)
+    ap.add_argument("--eval-every", type=int, default=0, help="held-out loss every this many steps (0: a quarter epoch)")
     ap.add_argument("--seed", type=int, default=11)
     ap.add_argument("--json")
-    ap.add_argument("--show", type=int, default=0, help="print this many held-out answers (synthetic) at the end")
+    ap.add_argument("--show", type=int, default=0, help="print this many held-out replies (synthetic) at the end")
     a = ap.parse_args()
     rng = random.Random(a.seed)
-    n_places = max(1, a.pairs // (2 * len(ATTR)))
-    P = places(n_places, a.seed)
+    P = places(a.places, a.seed)
+    qs = [(f, k, p + q) for f in P for k, (qq, _, _) in ATTR.items() for q in qq for p in PREFIX]
+    rng.shuffle(qs)
     train = []
-    for f in P:
-        for k, (qs, _, _) in ATTR.items():
-            for q in qs:
-                train.append({"messages": [{"role": "user", "content": q.format(c=f["c"])},
-                                           {"role": "assistant", "content": answer(rng, f, k)}]})
-    train = train[:a.pairs]
+    while len(train) < a.pairs:   # (each place's questions, in rounds; answers' paragraphs drawn afresh)
+        for f, k, q in qs[:a.pairs - len(train)]:
+            train.append({"messages": [{"role": "user", "content": q.format(c=f["c"])},
+                                       {"role": "assistant", "content": answer(rng, f, k)}]})
     hr = random.Random(a.seed + 1)
     held = [(f, k) for f in P for k in ATTR]
     hr.shuffle(held)
@@ -110,36 +115,41 @@ def main():
     s = cl.create(a.name, rank=a.rank, alpha=a.rank, sites="qkvof", max_len=a.max_len)
 
     def accuracy():
-        return sum(v.lower() in s.sample([{"role": "user", "content": q}], max_tokens=32).lower()
+        return sum(v.lower() in s.sample([{"role": "user", "content": q}], max_tokens=40).lower()
                    for q, v in held_q) / len(held_q)
 
-    rec = {"pairs": len(train), "held": len(held_q), "steps": [], "held_loss": []}
-    rec["held_loss"].append(s.forward(held_d)["mean_loss"])
-    rec["acc_before"] = accuracy()
-    print(f"{len(train)} pairs, {len(held_q)} held out; held-out loss {rec['held_loss'][0]:.4f} accuracy "
-          f"{rec['acc_before']:.3f}", flush=True)
-    t0, ttrain, ntok = time.time(), 0.0, 0
+    steps_ep = (len(train) + a.batch - 1) // a.batch
+    every = a.eval_every or max(1, steps_ep // 4)
+    rec = {"pairs": len(train), "held": len(held_q), "places": len(P), "steps": [], "held_eval": [], "acc": []}
+    rec["held_eval"].append((0, s.forward(held_d)["mean_loss"]))
+    rec["acc"].append((0, accuracy()))
+    print(f"{len(train)} pairs on {len(P)} places, {len(held_q)} held out; held-out loss {rec['held_eval'][0][1]:.4f} "
+          f"accuracy {rec['acc'][0][1]:.3f}", flush=True)
+    t0, ttrain, ntok, step = time.time(), 0.0, 0, 0
     for ep in range(a.epochs):
         rng.shuffle(train)
         for i in range(0, len(train), a.batch):
             fb = s.forward_backward(train[i:i + a.batch])
             op = s.optim_step(lr=a.lr, grad_clip=1.0)
+            step += 1
             ttrain += fb["seconds"]
             ntok += fb["tokens"]
             rec["steps"].append({"step": op["step"], "loss": fb["mean_loss"], "rows": fb["rows"], "T": fb.get("T"),
                                  "tokens": fb["tokens"], "s": fb["seconds"], "grad_norm": op["grad_norm"]})
-        hl = s.forward(held_d)["mean_loss"]
-        rec["held_loss"].append(hl)
-        print(f"epoch {ep + 1}: step {rec['steps'][-1]['step']} loss {rec['steps'][-1]['loss']:.4f} held-out "
-              f"{hl:.4f}; {ntok / max(ttrain, 1e-9):.0f} training tok/s in forward_backward, "
-              f"{time.time() - t0:.0f} s wall", flush=True)
-    rec["acc_after"] = accuracy()
-    for q, v in held_q[:a.show]:
-        print(f"  Q {q!r} want {v!r} got {s.sample([{'role': 'user', 'content': q}], max_tokens=32)!r}", flush=True)
+            if step % every == 0:
+                rec["held_eval"].append((step, s.forward(held_d)["mean_loss"]))
+        acc = accuracy()
+        rec["acc"].append((step, acc))
+        print(f"epoch {ep + 1}: step {step} loss {rec['steps'][-1]['loss']:.4f} held-out "
+              f"{' '.join(f'{x:.4f}' for _, x in rec['held_eval'][-4:])} accuracy {acc:.3f}; "
+              f"{ntok / max(ttrain, 1e-9):.0f} training tok/s in forward_backward, {time.time() - t0:.0f} s wall",
+              flush=True)
     rec["wall"] = time.time() - t0
     rec["train_tok_s"] = ntok / max(ttrain, 1e-9)
     rec["tokens"] = ntok
-    print(f"held-out accuracy {rec['acc_before']:.3f} -> {rec['acc_after']:.3f}; {rec['wall']:.0f} s wall, "
+    for q, v in held_q[:a.show]:
+        print(f"  Q {q!r} want {v!r} got {s.sample([{'role': 'user', 'content': q}], max_tokens=40)!r}", flush=True)
+    print(f"accuracy {' '.join(f'{x:.3f}' for _, x in rec['acc'])}; {rec['wall']:.0f} s wall, "
           f"{rec['train_tok_s']:.0f} tok/s", flush=True)
     s.delete()
     if a.json:
