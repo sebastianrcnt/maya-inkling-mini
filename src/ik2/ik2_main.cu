@@ -1886,14 +1886,24 @@ void loop_gates_chunk(Work& W, const k::LoopGate* gt, int n, int T, int C, int R
     const float one = 1.0f, zero = 0.0f;
     float *a1 = W.lp_a, *a2 = a1 + (size_t) T * R, *g = a2 + (size_t) T * R;
     float *f = W.lp_f, *gn = f + (size_t) T * C;
+    // (IK2_LOOP_TF32=1: the four products on the TF32 tensor cores - F32 in and out, the inputs' mantissas cut to 10
+    //  bits - instead of the F32 SGEMM; not the default path's bits)
+    static const bool tf32 = getenv("IK2_LOOP_TF32") && std::atoi(getenv("IK2_LOOP_TF32"));
+    auto sgemm = [&](cublasOperation_t ta, int m, int nn, int kk, const float* A, int lda, const float* B, int ldb,
+                     float* Cm, int ldc) {
+        if (tf32)
+            CB(cublasGemmEx(g_blas, ta, CUBLAS_OP_N, m, nn, kk, &one, A, CUDA_R_32F, lda, B, CUDA_R_32F, ldb, &zero, Cm,
+                            CUDA_R_32F, ldc, CUBLAS_COMPUTE_32F_FAST_TF32, CUBLAS_GEMM_DEFAULT));
+        else CB(cublasSgemm(g_blas, ta, CUBLAS_OP_N, m, nn, kk, &one, A, lda, B, ldb, &zero, Cm, ldc));
+    };
     for (int j = 0; j < n; ++j) {
         // a1 [T][R] = x D_x^T, a2 = m D_m^T (D [R][2 C]: its rows' halves)
-        CB(cublasSgemm(g_blas, CUBLAS_OP_T, CUBLAS_OP_N, R, T, C, &one, gt[j].D, 2 * C, gt[j].x, C, &zero, a1, R));
-        CB(cublasSgemm(g_blas, CUBLAS_OP_T, CUBLAS_OP_N, R, T, C, &one, gt[j].D + C, 2 * C, gt[j].m, C, &zero, a2, R));
+        sgemm(CUBLAS_OP_T, R, T, C, gt[j].D, 2 * C, gt[j].x, C, a1, R);
+        sgemm(CUBLAS_OP_T, R, T, C, gt[j].D + C, 2 * C, gt[j].m, C, a2, R);
         k::loop_gate_mix(gt[j].x, gt[j].m, a1, a2, T, C, R, eps, g, g_s);
         // f [T][C] = g F, gn = g G (F, G [R][C])
-        CB(cublasSgemm(g_blas, CUBLAS_OP_N, CUBLAS_OP_N, C, T, R, &one, gt[j].F, C, g, R, &zero, f, C));
-        CB(cublasSgemm(g_blas, CUBLAS_OP_N, CUBLAS_OP_N, C, T, R, &one, gt[j].G, C, g, R, &zero, gn, C));
+        sgemm(CUBLAS_OP_N, C, T, R, gt[j].F, C, g, R, f, C);
+        sgemm(CUBLAS_OP_N, C, T, R, gt[j].G, C, g, R, gn, C);
         k::loop_gate_blend(gt[j].x, gt[j].m, f, gn, (size_t) T * C, gt[j].y, g_s);
     }
 }

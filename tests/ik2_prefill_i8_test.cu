@@ -320,6 +320,10 @@ int main(int argc, char** argv) {
         std::printf("not available on this GPU\n");
         return 2;
     }
+    if (getenv("I8_BENCH_ONLY")) {   // (profiling: the bench shapes only)
+        bench(k::kNVFP4);
+        return 0;
+    }
     std::mt19937 rng(1234);
     const std::vector<int> cnt = {1, 70, 300, 129};
     const int T = 200, E = (int) cnt.size();
