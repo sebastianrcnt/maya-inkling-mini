@@ -966,6 +966,22 @@ bool qgemm_cublas(const QMat& W, bool trans, const uint8_t* const* base, const s
     cublasHandle_t h = blas_tc();
     TCB(cublasSetStream(h, s));
     const float one = 1.0f;
+    constexpr int kMaxStr = 8;
+    static const int nstr = std::max(1, std::min(kMaxStr, getenv("IK2_TRAIN_QSTREAMS") ? std::atoi(getenv("IK2_TRAIN_QSTREAMS")) : 4));
+    static cudaStream_t qs[kMaxStr];
+    static cublasHandle_t hs[kMaxStr];
+    static cudaEvent_t ev_go, ev_done[kMaxStr];
+    static bool made = false;
+    if (!made) {
+        for (int q = 0; q < nstr; ++q) {
+            TCU(cudaStreamCreateWithFlags(&qs[q], cudaStreamNonBlocking));
+            TCB(cublasCreate(&hs[q]));
+            TCB(cublasSetMathMode(hs[q], CUBLAS_DEFAULT_MATH));
+            TCU(cudaEventCreateWithFlags(&ev_done[q], cudaEventDisableTiming));
+        }
+        TCU(cudaEventCreateWithFlags(&ev_go, cudaEventDisableTiming));
+        made = true;
+    }
     for (int b0 = 0; b0 < ng; b0 += G) {
         const int n = std::min(G, ng - b0);
         const dim3 dg((unsigned) ((W.K + 63) / 64), (unsigned) ((W.N + 63) / 64), (unsigned) n);
@@ -980,13 +996,22 @@ bool qgemm_cublas(const QMat& W, bool trans, const uint8_t* const* base, const s
             default: std::abort();
         }
 #undef DQ
+        // the experts' GEMMs are small (a few hundred rows): on NSTR streams at once (each writes its own rows)
+        TCU(cudaEventRecord(ev_go, s));
+        for (int q = 0; q < nstr; ++q) TCU(cudaStreamWaitEvent(qs[q], ev_go, 0));
         for (int j = 0; j < n; ++j) {
             const int r0 = g0[b0 + j], m = g1[b0 + j] - r0;
             if (m <= 0) continue;
+            const int q = j % nstr;
+            TCB(cublasSetStream(hs[q], qs[q]));
             // row-major C [m][Nout] = A [m][Kd] B^T, B [Nout][Kd]: column-major C^T = B^T(op T) A^T
-            TCB(cublasGemmEx(h, CUBLAS_OP_T, CUBLAS_OP_N, Nout, m, Kd, &one, bh + (size_t) j * mat, CUDA_R_16BF, Kd,
+            TCB(cublasGemmEx(hs[q], CUBLAS_OP_T, CUBLAS_OP_N, Nout, m, Kd, &one, bh + (size_t) j * mat, CUDA_R_16BF, Kd,
                              ah + (size_t) r0 * Kd, CUDA_R_16BF, Kd, &beta, Cm + (size_t) r0 * ldc, CUDA_R_32F, ldc,
                              CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT_TENSOR_OP));
+        }
+        for (int q = 0; q < nstr; ++q) {
+            TCU(cudaEventRecord(ev_done[q], qs[q]));
+            TCU(cudaStreamWaitEvent(s, ev_done[q], 0));
         }
     }
     TCU(cudaGetLastError());
@@ -2478,7 +2503,7 @@ void attn_bwd(const AttnShape& a, const float* q, const float* k, const float* v
                 }
             }
             if (fl && cr.nk <= 4096) {
-                static const bool tab = !(getenv("IK2_TRAIN_RELTAB") && !std::atoi(getenv("IK2_TRAIN_RELTAB")));
+                static const bool tab = getenv("IK2_TRAIN_RELTAB") && std::atoi(getenv("IK2_TRAIN_RELTAB"));
 #define DLSE(D, N)                                                                                               \
     do {                                                                                                         \
         if (tab && std::min(cr.extent, cr.window) <= kRelTab)                                                    \
