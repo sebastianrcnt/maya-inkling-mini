@@ -160,6 +160,8 @@ def flat_grads(L, tr):
 
 def main():
     ik2t.guard()
+    import test_ops
+    test_ops.TOL_SCALE = ik2t.TOL_X
     L = ik2t.Lib()
     rng = np.random.default_rng(11)
     torch.manual_seed(11)

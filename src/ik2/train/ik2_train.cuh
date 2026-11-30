@@ -34,6 +34,9 @@ QMat rows(const QMat& m, int r0, int n);
 ///   trans = false (the forward):        C[m][n] = alpha_m sum_k A[a(m)][k] W[n][k]   (C [M][W.N], A [*][W.K])
 ///   trans = true  (the data gradient):  C[m][n] = alpha_m sum_k A[a(m)][k] W[k][n]   (C [M][W.K], A [*][W.N])
 /// a(m) = arow ? arow[m] : m; alpha_m = alpha ? alpha[m] : 1; C = beta C + ... (beta 0: C is overwritten).
+/// the GEMM kernel (IK2_TRAIN_GEMM, read once): 0 the FP32 SIMT kernel (the reference), 1 the tensor cores with a
+/// 3-term BF16 split (the default), 2 the tensor cores with BF16 inputs
+void set_qgemm_mode(int m);
 void qgemm(const QMat& W, bool trans, const float* A, int lda, const int* arow, int M, float* Cm, int ldc,
            const float* alpha, float beta, cudaStream_t s);
 /// The same grouped (the routed experts): rows of A in tiles of up to 64, tile i rows [tile_r0[i], tile_r1[i]) with

@@ -2,6 +2,8 @@
 // the loss and the LoRA parameters, forward (as the backward recomputes it) and backward.  F32 throughout; the frozen
 // weights are read as the engine holds them and decoded in registers / shared memory, never stored decoded.
 // The derivations are in docs/ik2-lora-backward.md; tests/ik2_train/ holds each one to torch's float64 autograd.
+#include <cuda_bf16.h>
+#include <string>
 #include "ik2_train.cuh"
 
 #include <cublas_v2.h>
@@ -14,6 +16,8 @@
 #include <cstring>
 
 namespace ik2::train {
+int g_qgemm_mode = -1;   // (qgemm_mode)
+void set_qgemm_mode(int m) { g_qgemm_mode = m; }
 namespace {
 
 #define TCU(x)                                                                                                         \
@@ -243,6 +247,162 @@ __global__ __launch_bounds__(256) void qgemm_kernel(int WN, int WK, const uint8_
     }
 }
 
+// ---- the same GEMM on the tensor cores (mma.sync m16n8k16, BF16 inputs, FP32 accumulation; sm_80+).  Each value
+// of A and of the decoded weight is split into bf16 hi + lo (lo = the rounding rest), and SPLIT = 3 sums hi hi + hi lo +
+// lo hi: about 16 mantissa bits a product, close to the FP32 SIMT kernel above (the reference); SPLIT = 1: hi hi only
+// (plain BF16 inputs).  Same tiles (64 x 64, k-steps of 32, 256 threads), the weight decoded once a tile as above;
+// 8 warps of 32 x 16 outputs.  Selected by IK2_TRAIN_GEMM (qgemm_mode below).
+constexpr int TPAD = 40;   // a shared row: 32 bf16 + 8 of padding (80 bytes: the fragment loads spread over the banks)
+__device__ __forceinline__ void split_bf16(float x, __nv_bfloat16& hi, __nv_bfloat16& lo) {
+    hi = __float2bfloat16_rn(x);
+    lo = __float2bfloat16_rn(x - __bfloat162float(hi));
+}
+__device__ __forceinline__ void mma_bf16(float* c, const uint32_t* a, const uint32_t* b) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+    asm volatile("mma.sync.aligned.m16n8k16.row.col.f32.bf16.bf16.f32 {%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, "
+                 "{%0,%1,%2,%3};\n"
+                 : "+f"(c[0]), "+f"(c[1]), "+f"(c[2]), "+f"(c[3])
+                 : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(b[0]), "r"(b[1]));
+#endif
+}
+template <int TY, bool TRANS, int SPLIT>
+__global__ __launch_bounds__(256) void qgemm_tc_kernel(int WN, int WK, const uint8_t* wp, const uint16_t* wd, size_t rb,
+                                                       const uint8_t* const* base, const int* tile_g,
+                                                       const int* tile_r0, const int* tile_r1, int M,
+                                                       const float* __restrict__ A, int lda,
+                                                       const int* __restrict__ arow, float* Cm, int ldc,
+                                                       const float* __restrict__ alpha, float beta) {
+    constexpr int NS = SPLIT == 3 ? 2 : 1;
+    const int Nout = TRANS ? WK : WN, Kd = TRANS ? WN : WK;
+    int r0, r1;
+    const uint8_t* W = wp;
+    if (tile_g) {
+        r0 = tile_r0[blockIdx.x], r1 = tile_r1[blockIdx.x];
+        W = base[tile_g[blockIdx.x]];
+    } else {
+        r0 = blockIdx.x * QBM, r1 = min(M, r0 + QBM);
+    }
+    const int n0 = blockIdx.y * QBN;
+    __shared__ __align__(16) __nv_bfloat16 As[NS][QBM][TPAD];   // [m][k]
+    __shared__ __align__(16) __nv_bfloat16 Bs[NS][QBN][TPAD];   // [n][k]
+    const int tid = threadIdx.x, lane = tid & 31, warp = tid >> 5;
+    const int wm = (warp >> 2) * 32, wn = (warp & 3) * 16, g = lane >> 2, t4 = lane & 3;
+    float acc[2][2][4];
+#pragma unroll
+    for (int i = 0; i < 2; ++i)
+#pragma unroll
+        for (int j = 0; j < 2; ++j)
+#pragma unroll
+            for (int q = 0; q < 4; ++q) acc[i][j][q] = 0.0f;
+    const float* ap[8];
+    bool aok[8];
+#pragma unroll
+    for (int i = 0; i < 8; ++i) {
+        const int row = r0 + (tid >> 5) + 8 * i;
+        aok[i] = row < r1;
+        ap[i] = aok[i] ? A + (size_t) (arow ? arow[row] : row) * lda : A;
+    }
+    for (int k0 = 0; k0 < Kd; k0 += QBK) {
+        {
+            const int kk = tid & 31;
+            const bool kin = k0 + kk < Kd;
+#pragma unroll
+            for (int i = 0; i < 8; ++i) {
+                const float x = (aok[i] && kin) ? __ldg(ap[i] + k0 + kk) : 0.0f;
+                __nv_bfloat16 hi, lo;
+                split_bf16(x, hi, lo);
+                As[0][(tid >> 5) + 8 * i][kk] = hi;
+                if constexpr (NS == 2) As[1][(tid >> 5) + 8 * i][kk] = lo;
+            }
+        }
+        if constexpr (!TRANS) {
+            const int kk = tid & 31;
+#pragma unroll
+            for (int i = 0; i < 8; ++i) {
+                const int nn = (tid >> 5) + 8 * i, n = n0 + nn, k = k0 + kk;
+                const float x = (n < Nout && k < Kd) ? wval<TY>(W + (size_t) n * rb, wd, n, WK, k) : 0.0f;
+                __nv_bfloat16 hi, lo;
+                split_bf16(x, hi, lo);
+                Bs[0][nn][kk] = hi;
+                if constexpr (NS == 2) Bs[1][nn][kk] = lo;
+            }
+        } else {
+            const int nn = tid & 63;
+#pragma unroll
+            for (int i = 0; i < 8; ++i) {
+                const int kk = (tid >> 6) + 4 * i, n = n0 + nn, k = k0 + kk;
+                const float x = (n < Nout && k < Kd) ? wval<TY>(W + (size_t) k * rb, wd, k, WK, n) : 0.0f;
+                __nv_bfloat16 hi, lo;
+                split_bf16(x, hi, lo);
+                Bs[0][nn][kk] = hi;
+                if constexpr (NS == 2) Bs[1][nn][kk] = lo;
+            }
+        }
+        __syncthreads();
+#pragma unroll
+        for (int ks = 0; ks < QBK; ks += 16) {
+            uint32_t af[NS][2][4], bf[NS][2][2];
+#pragma unroll
+            for (int s = 0; s < NS; ++s) {
+#pragma unroll
+                for (int mt = 0; mt < 2; ++mt) {
+                    const int r = wm + mt * 16 + g;
+                    af[s][mt][0] = *(const uint32_t*) &As[s][r][ks + 2 * t4];
+                    af[s][mt][1] = *(const uint32_t*) &As[s][r + 8][ks + 2 * t4];
+                    af[s][mt][2] = *(const uint32_t*) &As[s][r][ks + 2 * t4 + 8];
+                    af[s][mt][3] = *(const uint32_t*) &As[s][r + 8][ks + 2 * t4 + 8];
+                }
+#pragma unroll
+                for (int nt = 0; nt < 2; ++nt) {
+                    const int c = wn + nt * 8 + g;
+                    bf[s][nt][0] = *(const uint32_t*) &Bs[s][c][ks + 2 * t4];
+                    bf[s][nt][1] = *(const uint32_t*) &Bs[s][c][ks + 2 * t4 + 8];
+                }
+            }
+#pragma unroll
+            for (int mt = 0; mt < 2; ++mt)
+#pragma unroll
+                for (int nt = 0; nt < 2; ++nt) {
+                    if constexpr (NS == 2) {   // (the small terms first)
+                        mma_bf16(acc[mt][nt], af[1][mt], bf[0][nt]);
+                        mma_bf16(acc[mt][nt], af[0][mt], bf[1][nt]);
+                    }
+                    mma_bf16(acc[mt][nt], af[0][mt], bf[0][nt]);
+                }
+        }
+        __syncthreads();
+    }
+#pragma unroll
+    for (int mt = 0; mt < 2; ++mt)
+#pragma unroll
+        for (int h = 0; h < 2; ++h) {
+            const int row = r0 + wm + mt * 16 + g + 8 * h;
+            if (row >= r1) continue;
+            const float al = alpha ? alpha[row] : 1.0f;
+#pragma unroll
+            for (int nt = 0; nt < 2; ++nt)
+#pragma unroll
+                for (int q = 0; q < 2; ++q) {
+                    const int col = n0 + wn + nt * 8 + 2 * t4 + q;
+                    if (col >= Nout) continue;
+                    float* c = Cm + (size_t) row * ldc + col;
+                    const float v = acc[mt][nt][2 * h + q] * al;
+                    *c = beta == 0.0f ? v : beta * *c + v;
+                }
+        }
+}
+
+// IK2_TRAIN_GEMM: simt (the FP32 kernel: the reference), tc (the tensor cores, 3-term split: the default), bf16 (the
+// tensor cores, BF16 inputs)
+int qgemm_mode() {
+    if (g_qgemm_mode < 0) {
+        const char* e = getenv("IK2_TRAIN_GEMM");
+        const std::string v = e ? e : "tc";
+        g_qgemm_mode = v == "simt" ? 0 : v == "bf16" ? 2 : 1;
+    }
+    return g_qgemm_mode;
+}
+
 template <bool TRANS>
 void qgemm_launch(const QMat& W, const uint8_t* const* base, const int* tg, const int* tr0, const int* tr1,
                   int n_tiles, int M, const float* A, int lda, const int* arow, float* Cm, int ldc,
@@ -252,8 +412,19 @@ void qgemm_launch(const QMat& W, const uint8_t* const* base, const int* tg, cons
     if (grid.x == 0 || grid.y == 0) return;
     const size_t rb = row_bytes(W.type, W.K);
     const auto* wp = (const uint8_t*) W.p;
-#define QG(TY) qgemm_kernel<TY, TRANS><<<grid, 256, 0, s>>>(W.N, W.K, wp, W.d, rb, base, tg, tr0, tr1, M, A, lda, \
-                                                            arow, Cm, ldc, alpha, beta)
+    const int mode = qgemm_mode();
+#define QG(TY)                                                                                                         \
+    do {                                                                                                               \
+        if (mode == 1)                                                                                                 \
+            qgemm_tc_kernel<TY, TRANS, 3><<<grid, 256, 0, s>>>(W.N, W.K, wp, W.d, rb, base, tg, tr0, tr1, M, A, lda,   \
+                                                               arow, Cm, ldc, alpha, beta);                            \
+        else if (mode == 2)                                                                                            \
+            qgemm_tc_kernel<TY, TRANS, 1><<<grid, 256, 0, s>>>(W.N, W.K, wp, W.d, rb, base, tg, tr0, tr1, M, A, lda,   \
+                                                               arow, Cm, ldc, alpha, beta);                            \
+        else                                                                                                           \
+            qgemm_kernel<TY, TRANS><<<grid, 256, 0, s>>>(W.N, W.K, wp, W.d, rb, base, tg, tr0, tr1, M, A, lda, arow,   \
+                                                         Cm, ldc, alpha, beta);                                        \
+    } while (0)
     switch (W.type) {
         case kTF32: QG(kTF32); break;
         case kTF16: QG(kTF16); break;

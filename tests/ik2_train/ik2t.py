@@ -23,6 +23,9 @@ T_F32, T_F16, T_BF16, T_Q8_0, T_NVFP4, T_Q8P = 0, 1, 30, 8, 40, 1008
 
 # the GPU the tests run on, by UUID (IK2_GPU; never an index - the PCIe order is not fixed, and another card may be in
 # the box): CUDA sees only it, so the library's device 0 is that card
+# the model-level tests compare with float64 at FP32 tolerances under IK2_TRAIN_GEMM=simt (the reference kernel);
+# the tensor-core kernel (the default) rounds a little more (about 5e-6 a GEMM): tolerances x 10 there
+TOL_X = 1.0 if os.environ.get("IK2_TRAIN_GEMM", "tc") == "simt" else 10.0
 GPU = os.environ.get("IK2_GPU") or os.environ.get("TEST_GPU_UUID") or "GPU-92807059-a94b-5ed5-ad34-ad2eed0b9b46"   # (gpu-test.sh: the test card)
 os.environ.setdefault("CUDA_VISIBLE_DEVICES", GPU)
 

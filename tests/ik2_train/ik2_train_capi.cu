@@ -65,6 +65,7 @@ void ik2t_mem(unsigned long long* fr, unsigned long long* tot) {
 }
 
 // ---- ops
+void ik2t_set_gemm(int m) { set_qgemm_mode(m); }
 void ik2t_qgemm(int type, unsigned long long p, unsigned long long d, int N, int K, int trans, unsigned long long A,
                 int lda, unsigned long long arow, int M, unsigned long long C, int ldc, unsigned long long alpha,
                 float beta) {

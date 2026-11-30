@@ -20,6 +20,8 @@ from test_ops import ROWS, FAIL, check  # noqa: E402
 
 def main():
     ik2t.guard()
+    import test_ops
+    test_ops.TOL_SCALE = ik2t.TOL_X
     L = ik2t.Lib()
     L.L.ik2t_trainer_segments.argtypes = [ctypes.c_void_p, ctypes.c_void_p]
     rng = np.random.default_rng(21)

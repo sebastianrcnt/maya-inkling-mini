@@ -25,7 +25,11 @@ FAIL = []
 PEAK = [0]
 
 
+TOL_SCALE = 1.0   # (test_e2e / test_pack: 10 with the tensor-core GEMM, ik2t.TOL_X)
+
+
 def check(name, got, ref, tol=2e-5):
+    tol *= TOL_SCALE
     got = np.asarray(got, dtype=np.float64)
     ref = ref.detach().numpy() if isinstance(ref, torch.Tensor) else np.asarray(ref, dtype=np.float64)
     assert got.shape == ref.shape, (name, got.shape, ref.shape)
@@ -56,6 +60,9 @@ def f32(rng, *shape, s=1.0):
 
 
 # ---------------------------------------------------------------------------------------------------------------
+GEMM_MODES = ((0, "simt", 1e-5), (1, "tc", 2e-5), (2, "bf16", 1.5e-2))   # IK2_TRAIN_GEMM: the kernels, their tolerances
+
+
 def test_qgemm(L, rng):
     for fmt, N, K in [("f32", 96, 128), ("f16", 96, 128), ("bf16", 96, 128), ("q8_0", 160, 256), ("q8p", 160, 256),
                       ("nvfp4", 192, 256), ("nvfp4", 2304, 1152), ("q8_0", 1152, 2304)]:
@@ -69,12 +76,16 @@ def test_qgemm(L, rng):
             alpha = (rng.random(M) + 0.5).astype(np.float32)
             C0 = f32(rng, M, Nout)
             dA, dar, dal, dC = L.put(A), L.put(arow), L.put(alpha), L.put(C0)
-            L.qgemm(W.type, ik2t.U64(W.p), ik2t.U64(W.d), N, K, trans, ik2t.U64(dA), Kin, ik2t.U64(dar), M,
-                    ik2t.U64(dC), Nout, ik2t.U64(dal), ik2t.F32(0.5))
-            got = L.get(dC, (M, Nout))
             Ar = t64(A)[torch.from_numpy(arow).long()]
             ref = 0.5 * t64(C0) + t64(alpha)[:, None] * (Ar @ (Wv if trans else Wv.T))
-            check(f"qgemm {fmt} {N}x{K} {'dX=dY W' if trans else 'Y=X W^T'}", got, ref, 1e-5)
+            for mode, mn, tol in GEMM_MODES:
+                L.L.ik2t_set_gemm(mode)
+                L.set(dC, C0)
+                L.qgemm(W.type, ik2t.U64(W.p), ik2t.U64(W.d), N, K, trans, ik2t.U64(dA), Kin, ik2t.U64(dar), M,
+                        ik2t.U64(dC), Nout, ik2t.U64(dal), ik2t.F32(0.5))
+                got = L.get(dC, (M, Nout))
+                check(f"qgemm {mn} {fmt} {N}x{K} {'dX=dY W' if trans else 'Y=X W^T'}", got, ref, tol)
+            L.L.ik2t_set_gemm(-1)
 
 
 def test_qgemm_grouped(L, rng):
@@ -98,19 +109,22 @@ def test_qgemm_grouped(L, rng):
             arow = rng.integers(0, 60, S).astype(np.int32)
             alpha = (rng.random(S) + 0.5).astype(np.float32)
             dsrc, dar, dal, dC = L.put(src), L.put(arow), L.put(alpha), L.zeros((S, Nout))
-            L.qgemm_grouped(mats[0].type, N, K, trans, ik2t.U64(base), ik2t.U64(dtg), ik2t.U64(dt0), ik2t.U64(dt1),
-                            len(tg), ik2t.U64(dsrc), Kin, ik2t.U64(dar), ik2t.U64(dC), Nout, ik2t.U64(dal),
-                            ik2t.F32(0.0))
-            got = L.get(dC, (S, Nout))
-            ref = torch.zeros(S, Nout, dtype=DT)
-            for e in range(E):
-                a, b = starts[e], starts[e + 1]
-                if a == b:
-                    continue
-                Wv = t64(mats[e].val)
-                X = t64(src)[torch.from_numpy(arow[a:b]).long()]
-                ref[a:b] = t64(alpha[a:b])[:, None] * (X @ (Wv if trans else Wv.T))
-            check(f"qgemm_grouped {fmt} E{E} {'dX' if trans else 'Y'}", got, ref, 1e-5)
+            for mode, mn, tol in GEMM_MODES:
+                L.L.ik2t_set_gemm(mode)
+                L.qgemm_grouped(mats[0].type, N, K, trans, ik2t.U64(base), ik2t.U64(dtg), ik2t.U64(dt0), ik2t.U64(dt1),
+                                len(tg), ik2t.U64(dsrc), Kin, ik2t.U64(dar), ik2t.U64(dC), Nout, ik2t.U64(dal),
+                                ik2t.F32(0.0))
+                got = L.get(dC, (S, Nout))
+                ref = torch.zeros(S, Nout, dtype=DT)
+                for e in range(E):
+                    a, b = starts[e], starts[e + 1]
+                    if a == b:
+                        continue
+                    Wv = t64(mats[e].val)
+                    X = t64(src)[torch.from_numpy(arow[a:b]).long()]
+                    ref[a:b] = t64(alpha[a:b])[:, None] * (X @ (Wv if trans else Wv.T))
+                check(f"qgemm_grouped {mn} {fmt} E{E} {'dX' if trans else 'Y'}", got, ref, tol)
+            L.L.ik2t_set_gemm(-1)
 
 
 def test_rms(L, rng):
