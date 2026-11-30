@@ -38,6 +38,9 @@
 #include "ds4_lt.hpp"   // (AMD: the prompt's FP16 GEMMs on hipBLASLt, the kernel a shape measured and kept)
 #endif
 #include "maya/kernels/cpu/pool.hpp"
+#ifdef IK2_TRAIN
+#include "train/ik2_train_model.cuh"
+#endif
 
 #include <cublas_v2.h>
 #include <cuda_fp16.h>
@@ -6866,6 +6869,10 @@ void embed_row(Model& M, int t, float* raw, float* out) {
     k::rms(raw, M.embd_norm, 1, C, M.c.eps, out, g_s);
 }
 
+#ifdef IK2_TRAIN
+#include "train/ik2_train_bridge.inc"
+#endif
+
 }  // namespace
 
 // Hardware check: what Inkling 2 is supported on is listed in docs/INKLING2.md.  Outside it the engine stops with one
@@ -7270,6 +7277,9 @@ int main(int argc, char** argv) {
     double cache_gb = 60;
     bool cache_set = false;
     int image_token = 200054;   // --image-token: Inkling 2's <|unused_200054|>, the template's placeholder of a picture
+#ifdef IK2_TRAIN
+    TrainCli tcli;   // --train-*: LoRA SFT steps over --tokens (src/ik2/train/ik2_train_bridge.inc)
+#endif
     for (int i = 1; i < argc; ++i) {
         const std::string a = argv[i];
         auto next = [&]() -> std::string {
@@ -7336,6 +7346,17 @@ int main(int argc, char** argv) {
             drafting = next();
             if (drafting != "auto" && drafting != "on" && drafting != "off") die("--drafting: auto, on or off");
         }
+#ifdef IK2_TRAIN
+        else if (a == "--train-steps") tcli.steps = std::atoi(next().c_str());
+        else if (a == "--train-from") tcli.from = std::atoi(next().c_str());
+        else if (a == "--train-lr") tcli.lr = (float) std::atof(next().c_str());
+        else if (a == "--train-rank") tcli.rank = std::atoi(next().c_str());
+        else if (a == "--train-alpha") tcli.alpha = (float) std::atof(next().c_str());
+        else if (a == "--train-clip") tcli.max_norm = (float) std::atof(next().c_str());
+        else if (a == "--train-q-chunk") tcli.q_chunk = std::atoi(next().c_str());
+        else if (a == "--train-ckpt") tcli.host_ckpt = next() != "vram";
+        else if (a == "--train-out") tcli.out = next();
+#endif
         else die("unknown argument " + a);
     }
     g_depth = getenv("IK2_DEPTH") ? std::max(0, std::atoi(getenv("IK2_DEPTH"))) : 0;   // (tests: a long context's speed without its prompt)
@@ -9412,6 +9433,12 @@ int main(int argc, char** argv) {
         return v;
     };
 
+#ifdef IK2_TRAIN
+    if (tcli.steps > 0) {
+        if (serve) die("--train-steps runs over --tokens, not with --serve");
+        return train_cli(M, prompt, tcli);
+    }
+#endif
     if (serve) {
         // --serve: requests on stdin, a line each - "GEN max_new temperature top_p seed stop,stop ids,ids,..." - and
         // the answer on stdout as "@TOK id" lines then "@END reason prompt_tokens cached_tokens prompt_s gen_s".  The
