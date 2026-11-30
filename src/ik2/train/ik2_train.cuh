@@ -124,11 +124,13 @@ struct AttnShape {
 };
 size_t attn_scratch(const AttnShape& a, int q_chunk);
 void attn_fwd(const AttnShape& a, const float* q, const float* k, const float* v, const float* r, const float* sink,
-              const float* proj, float* o, float* scratch, int q_chunk, cudaStream_t s);
+              const float* proj, float* o, float* scratch, int q_chunk, cudaStream_t s, float* lse = nullptr);
+/// lse: [T][H], written by a fused forward (IK2_TRAIN_TF32 + IK2_TRAIN_FLASH) and read by the backward - the same
+/// buffer to both, or null (the unfused path)
 /// do [T][H][D] -> dq, dr, dsink (written), dk, dv (written)
 void attn_bwd(const AttnShape& a, const float* q, const float* k, const float* v, const float* r, const float* sink,
               const float* proj, const float* dout, float* dq, float* dk, float* dv, float* dr, float* dsink,
-              float* scratch, int q_chunk, cudaStream_t s);
+              float* scratch, int q_chunk, cudaStream_t s, const float* lse = nullptr);
 
 // ---- the MoE
 /// The router over logits [T][E]: sc = sigmoid; the K largest of sc + bias (ties: the lower expert) -> top [T][K] in

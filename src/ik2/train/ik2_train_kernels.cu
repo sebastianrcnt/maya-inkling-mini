@@ -1801,6 +1801,221 @@ void loop_gate_bwd(const float* x, const float* m, const float* D, const float* 
         else ATTN_PROBS_NPT(0, n, st, __VA_ARGS__);                                                      \
     } while (0)
 #define ATTN_DLOGITS(n, st, ...) ATTN_DR(attn_dlogits_kernel, n, st, __VA_ARGS__)
+
+// ---- fused attention forward (IK2_TRAIN_TF32=1 and IK2_TRAIN_FLASH, default 1; D 128, d_rel 16 or 32): TF32 tensor
+// cores, online softmax, only the key tiles a query tile can see; writes o and each row's log-sum-exp (with the sink)
+// for the backward, which then forms the probabilities in one pass (attn_dlogits_lse_kernel)
+__device__ __forceinline__ uint32_t f2tf32(float x) {
+    uint32_t r;
+    asm("cvt.rna.tf32.f32 %0, %1;\n" : "=r"(r) : "f"(x));
+    return r;
+}
+__device__ __forceinline__ void mma_tf32(float* c, const uint32_t* a, const uint32_t* b) {
+    asm volatile(
+        "mma.sync.aligned.m16n8k8.row.col.f32.tf32.tf32.f32 {%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};\n"
+        : "+f"(c[0]), "+f"(c[1]), "+f"(c[2]), "+f"(c[3])
+        : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(b[0]), "r"(b[1]));
+}
+template <int DR>
+__global__ __launch_bounds__(128) void flash_fwd_kernel(AttnShape a, const float* __restrict__ q,
+                                                        const float* __restrict__ k, const float* __restrict__ v,
+                                                        const float* __restrict__ r, const float* __restrict__ sink,
+                                                        const float* __restrict__ proj, float* o, float* lse) {
+    constexpr int D = 128, BQ = 64, BK = 32, KS = 132, VS = 136, PS = 36;
+    __shared__ __align__(16) float Ks[BK * KS];
+    __shared__ __align__(16) float Vs[BK * VS];
+    __shared__ float Ps[4][16 * PS];
+    const int T = a.T, HD = a.H * D, KD = a.KV * D, GQA = a.H / a.KV;
+    const int h = blockIdx.y, kvh = h / GQA, qt0 = blockIdx.x * BQ;
+    const int tid = threadIdx.x, lane = tid & 31, w = tid >> 5, g = lane >> 2, t4 = lane & 3;
+    int tr[2] = {qt0 + w * 16 + g, qt0 + w * 16 + g + 8};
+    const bool vr[2] = {tr[0] < T, tr[1] < T};
+    uint32_t qf[16][4];
+    {
+        const float* qa = q + (size_t) min(tr[0], T - 1) * HD + h * D;
+        const float* qb = q + (size_t) min(tr[1], T - 1) * HD + h * D;
+#pragma unroll
+        for (int ks = 0; ks < 16; ++ks) {
+            qf[ks][0] = f2tf32(qa[ks * 8 + t4]), qf[ks][1] = f2tf32(qb[ks * 8 + t4]);
+            qf[ks][2] = f2tf32(qa[ks * 8 + t4 + 4]), qf[ks][3] = f2tf32(qb[ks * 8 + t4 + 4]);
+        }
+    }
+    float rr[2][DR];
+    int sg[2];
+#pragma unroll
+    for (int i = 0; i < 2; ++i) {
+        const int t = min(tr[i], T - 1);
+#pragma unroll
+        for (int d = 0; d < DR; ++d) rr[i][d] = r[((size_t) t * a.H + h) * DR + d];
+        sg[i] = a.seg ? a.seg[t] : 0;
+    }
+    const int last = min(T, qt0 + BQ) - 1;
+    int kmin = a.window >= T ? 0 : max(0, qt0 - a.window + 1);
+    if (a.seg) kmin = max(kmin, a.seg[qt0]);
+    float m[2] = {-INFINITY, -INFINITY}, l[2] = {0.0f, 0.0f};
+    float oacc[16][4];
+#pragma unroll
+    for (int i = 0; i < 16; ++i)
+#pragma unroll
+        for (int j = 0; j < 4; ++j) oacc[i][j] = 0.0f;
+    float* P = Ps[w];
+    for (int kt = kmin; kt <= last; kt += BK) {
+        for (int i = tid; i < BK * 32; i += 128) {
+            const int row = i >> 5, c4 = i & 31, kk = kt + row;
+            float4 kx = make_float4(0.f, 0.f, 0.f, 0.f), vx = kx;
+            if (kk <= last) {
+                kx = *(const float4*) (k + (size_t) kk * KD + kvh * D + c4 * 4);
+                vx = *(const float4*) (v + (size_t) kk * KD + kvh * D + c4 * 4);
+            }
+            *(float4*) (Ks + row * KS + c4 * 4) = kx;
+            *(float4*) (Vs + row * VS + c4 * 4) = vx;
+        }
+        __syncthreads();
+        float sacc[4][4];
+#pragma unroll
+        for (int nt = 0; nt < 4; ++nt)
+#pragma unroll
+            for (int e = 0; e < 4; ++e) sacc[nt][e] = 0.0f;
+#pragma unroll
+        for (int ks = 0; ks < 16; ++ks)
+#pragma unroll
+            for (int nt = 0; nt < 4; ++nt) {
+                const float* kb = Ks + (nt * 8 + g) * KS + ks * 8 + t4;
+                const uint32_t b[2] = {f2tf32(kb[0]), f2tf32(kb[4])};
+                mma_tf32(sacc[nt], qf[ks], b);
+            }
+        float tmax[2] = {-INFINITY, -INFINITY};
+#pragma unroll
+        for (int nt = 0; nt < 4; ++nt)
+#pragma unroll
+            for (int e = 0; e < 4; ++e) {
+                const int ri = e >> 1, kk = kt + nt * 8 + 2 * t4 + (e & 1), t = tr[ri], dist = t - kk;
+                float x = -INFINITY;
+                if (vr[ri] && kk <= last && dist >= 0 && dist < a.window && kk >= sg[ri]) {
+                    x = sacc[nt][e] * a.qk_scale;
+                    if (dist < a.extent) {
+                        const float* pr = proj + (size_t) dist * DR;
+                        float b = 0.0f;
+#pragma unroll
+                        for (int d = 0; d < DR; d += 4) {
+                            const float4 p4 = __ldg((const float4*) (pr + d));
+                            b = fmaf(rr[ri][d], p4.x, b), b = fmaf(rr[ri][d + 1], p4.y, b);
+                            b = fmaf(rr[ri][d + 2], p4.z, b), b = fmaf(rr[ri][d + 3], p4.w, b);
+                        }
+                        x += b;
+                    }
+                }
+                sacc[nt][e] = x;
+                tmax[ri] = fmaxf(tmax[ri], x);
+            }
+        float al[2];
+#pragma unroll
+        for (int ri = 0; ri < 2; ++ri) {
+            float x = tmax[ri];
+            x = fmaxf(x, __shfl_xor_sync(0xffffffffu, x, 1));
+            x = fmaxf(x, __shfl_xor_sync(0xffffffffu, x, 2));
+            const float mn = fmaxf(m[ri], x);
+            al[ri] = mn == -INFINITY ? 1.0f : expf(m[ri] - mn);
+            m[ri] = mn;
+            l[ri] *= al[ri];
+        }
+#pragma unroll
+        for (int nt = 0; nt < 16; ++nt) oacc[nt][0] *= al[0], oacc[nt][1] *= al[0], oacc[nt][2] *= al[1], oacc[nt][3] *= al[1];
+#pragma unroll
+        for (int nt = 0; nt < 4; ++nt)
+#pragma unroll
+            for (int e = 0; e < 4; ++e) {
+                const int ri = e >> 1;
+                const float pv = sacc[nt][e] == -INFINITY ? 0.0f : expf(sacc[nt][e] - m[ri]);
+                l[ri] += pv;
+                P[(g + 8 * ri) * PS + nt * 8 + 2 * t4 + (e & 1)] = pv;
+            }
+        __syncwarp();
+#pragma unroll
+        for (int ks = 0; ks < 4; ++ks) {
+            const uint32_t af[4] = {f2tf32(P[g * PS + ks * 8 + t4]), f2tf32(P[(g + 8) * PS + ks * 8 + t4]),
+                                    f2tf32(P[g * PS + ks * 8 + t4 + 4]), f2tf32(P[(g + 8) * PS + ks * 8 + t4 + 4])};
+#pragma unroll
+            for (int nt = 0; nt < 16; ++nt) {
+                const uint32_t b[2] = {f2tf32(Vs[(ks * 8 + t4) * VS + nt * 8 + g]),
+                                       f2tf32(Vs[(ks * 8 + t4 + 4) * VS + nt * 8 + g])};
+                mma_tf32(oacc[nt], af, b);
+            }
+        }
+        __syncthreads();
+    }
+#pragma unroll
+    for (int ri = 0; ri < 2; ++ri) {
+        float x = l[ri];
+        x += __shfl_xor_sync(0xffffffffu, x, 1);
+        x += __shfl_xor_sync(0xffffffffu, x, 2);
+        if (!vr[ri]) continue;
+        const int t = tr[ri];
+        const float sk = sink[(size_t) t * a.H + h], mf = fmaxf(m[ri], sk);
+        const float sc = m[ri] == -INFINITY ? 0.0f : expf(m[ri] - mf);
+        const float lf = x * sc + expf(sk - mf), fac = sc / lf;
+        float* orow = o + (size_t) t * HD + h * D;
+#pragma unroll
+        for (int nt = 0; nt < 16; ++nt)
+            *(float2*) (orow + nt * 8 + 2 * t4) = make_float2(oacc[nt][2 * ri] * fac, oacc[nt][2 * ri + 1] * fac);
+        if (t4 == 0) lse[(size_t) t * a.H + h] = mf + logf(lf);
+    }
+}
+// the backward's probabilities from the forward's log-sum-exp, then dlogits as attn_dlogits_kernel: L (raw q k) -> P,
+// dP -> dlogits (times the scale); dr, dsink.  The row in registers (nk <= 256 NPT)
+template <int DR, int NPT>
+__global__ __launch_bounds__(256) void attn_dlogits_lse_kernel(ChunkRows cr, float* L, float* dP, const float* lse,
+                                                               const float* r, const float* sink, const float* proj,
+                                                               float* dr, float* dsink) {
+    const int i = blockIdx.x, j = i / cr.Tq, t = cr.t0 + i % cr.Tq, h = cr.g * cr.GQA + j;
+    __shared__ float rr[32];
+    if (threadIdx.x < DR) rr[threadIdx.x] = r[((size_t) t * cr.H + h) * DR + threadIdx.x];
+    __syncthreads();
+    float* row = L + (size_t) i * cr.nk;
+    float* dp = dP + (size_t) i * cr.nk;
+    const float ls = lse[(size_t) t * cr.H + h];
+    float pv[NPT], dv[NPT], delta = 0.0f;
+#pragma unroll
+    for (int q = 0; q < NPT; ++q) {
+        const int c = threadIdx.x + 256 * q;
+        pv[q] = 0.0f, dv[q] = 0.0f;
+        if (c < cr.nk) {
+            const float x = attn_logit<DR>(cr, t, c, row[c], rr, proj, DR);
+            pv[q] = x == -INFINITY ? 0.0f : expf(x - ls);
+            dv[q] = dp[c];
+            row[c] = pv[q];
+            delta += pv[q] * dv[q];
+        }
+    }
+    delta = block_sum(delta);
+    float acc[DR];
+#pragma unroll
+    for (int d = 0; d < DR; ++d) acc[d] = 0.0f;
+#pragma unroll
+    for (int q = 0; q < NPT; ++q) {
+        const int c = threadIdx.x + 256 * q;
+        if (c < cr.nk) {
+            const float dl = pv[q] * (dv[q] - delta);
+            dp[c] = dl * cr.qk_scale;
+            const int dist = t - (cr.k0 + c);
+            if (dl != 0.0f && dist >= 0 && dist < cr.extent && dist < cr.window) {
+                const float* pj = proj + (size_t) dist * DR;
+#pragma unroll
+                for (int d = 0; d < DR; ++d) acc[d] = fmaf(dl, pj[d], acc[d]);
+            }
+        }
+    }
+    __shared__ float sh[32 * 32];
+    __shared__ float red[32];
+    block_sums<32>(acc, DR, sh, red);
+    if (threadIdx.x < DR) dr[((size_t) t * cr.H + h) * DR + threadIdx.x] = red[threadIdx.x];
+    if (threadIdx.x == 0) dsink[(size_t) t * cr.H + h] = -expf(sink[(size_t) t * cr.H + h] - ls) * delta;
+}
+bool flash_ok(const AttnShape& a) {
+    static const bool on = getenv("IK2_TRAIN_TF32") && std::atoi(getenv("IK2_TRAIN_TF32")) &&
+                           !(getenv("IK2_TRAIN_FLASH") && !std::atoi(getenv("IK2_TRAIN_FLASH")));
+    return on && a.D == 128 && (a.d_rel == 16 || a.d_rel == 32) && a.H % a.KV == 0;
+}
 size_t attn_scratch(const AttnShape& a, int q_chunk) {
     const int GQA = a.H / a.KV, Tq = std::min(q_chunk, a.T);
     const int nk = a.window >= a.T ? a.T : std::min(a.T, a.window + Tq - 1);
@@ -1818,8 +2033,15 @@ ChunkRows chunk_rows(const AttnShape& a, int t0, int Tq, int g) {
 }
 }   // namespace
 void attn_fwd(const AttnShape& a, const float* q, const float* k, const float* v, const float* r, const float* sink,
-              const float* proj, float* o, float* scratch, int q_chunk, cudaStream_t s) {
+              const float* proj, float* o, float* scratch, int q_chunk, cudaStream_t s, float* lse) {
     const int HD = a.H * a.D, KD = a.KV * a.D, GQA = a.H / a.KV;
+    if (lse && flash_ok(a)) {
+        const dim3 grid((unsigned) ((a.T + 63) / 64), (unsigned) a.H);
+        if (a.d_rel == 16) flash_fwd_kernel<16><<<grid, 128, 0, s>>>(a, q, k, v, r, sink, proj, o, lse);
+        else flash_fwd_kernel<32><<<grid, 128, 0, s>>>(a, q, k, v, r, sink, proj, o, lse);
+        TCU(cudaGetLastError());
+        return;
+    }
     if (a.d_rel > 32) std::abort();
     for (int t0 = 0; t0 < a.T; t0 += q_chunk) {
         const int Tq = std::min(q_chunk, a.T - t0);
@@ -1838,7 +2060,8 @@ void attn_fwd(const AttnShape& a, const float* q, const float* k, const float* v
 }
 void attn_bwd(const AttnShape& a, const float* q, const float* k, const float* v, const float* r, const float* sink,
               const float* proj, const float* dout, float* dq, float* dk, float* dv, float* dr, float* dsink,
-              float* scratch, int q_chunk, cudaStream_t s) {
+              float* scratch, int q_chunk, cudaStream_t s, const float* lse) {
+    const bool fl = lse && flash_ok(a);   // (the forward ran fused: its log-sum-exp gives the probabilities)
     const int HD = a.H * a.D, KD = a.KV * a.D, GQA = a.H / a.KV;
     zero(dk, (size_t) a.T * KD, s);
     zero(dv, (size_t) a.T * KD, s);
@@ -1858,8 +2081,22 @@ void attn_bwd(const AttnShape& a, const float* q, const float* k, const float* v
                           P, cr.nk, LS, GQA, s);
             sgemm_batched(false, true, Tq, cr.nk, a.D, 1.0f, dout + (size_t) t0 * HD + h0 * a.D, HD, a.D, Vg, KD, 0,
                           0.0f, dP, cr.nk, LS, GQA, s);
-            ATTN_PROBS(GQA * Tq, s, cr, P, r, sink, proj, ps);
-            ATTN_DLOGITS(GQA * Tq, s, cr, P, dP, ps, proj, dr, dsink);
+            if (fl && cr.nk <= 4096) {
+#define DLSE(D, N) attn_dlogits_lse_kernel<D, N><<<GQA * Tq, 256, 0, s>>>(cr, P, dP, lse, r, sink, proj, dr, dsink)
+                if (a.d_rel == 16) {
+                    if (cr.nk <= 1024) DLSE(16, 4);
+                    else if (cr.nk <= 2048) DLSE(16, 8);
+                    else DLSE(16, 16);
+                } else {
+                    if (cr.nk <= 1024) DLSE(32, 4);
+                    else if (cr.nk <= 2048) DLSE(32, 8);
+                    else DLSE(32, 16);
+                }
+#undef DLSE
+            } else {
+                ATTN_PROBS(GQA * Tq, s, cr, P, r, sink, proj, ps);
+                ATTN_DLOGITS(GQA * Tq, s, cr, P, dP, ps, proj, dr, dsink);
+            }
             sgemm_batched(false, false, Tq, a.D, cr.nk, 1.0f, dP, cr.nk, LS, Kg, KD, 0, 0.0f,
                           dq + (size_t) t0 * HD + h0 * a.D, HD, a.D, GQA, s);
             // dk += sum_j dL_j^T q_j and dv += sum_j P_j^T dout_j: one GEMM each over the heads' rows stacked

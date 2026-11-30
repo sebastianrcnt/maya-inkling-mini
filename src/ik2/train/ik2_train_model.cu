@@ -141,7 +141,7 @@ struct Trainer::Impl {
         *og, *araw, *a, *rr, *m_in, *m_c, *xf, *rlog, *w, *moe, *mm, *outs;
     int* top;
     float* lu[kLoraSites];
-    float *gsc, *ascr;
+    float *gsc, *ascr, *alse;   // (alse: the fused attention's log-sum-exp, [T][H])
     // the experts' chunks
     float *gu, *hbuf, *ybuf, *dgu, *dhu;
     int *slot_tok, *inv, *tile_g, *tile_r0, *tile_r1;
@@ -308,6 +308,7 @@ struct Trainer::Impl {
             const size_t a1 = attn_scratch(sh, o.q_chunk);
             sh.window = 1 << 30;
             ascr = A<float>(std::max(a1, attn_scratch(sh, o.q_chunk)));
+            alse = A<float>((size_t) T * c.H);
         }
         gu = A<float>((size_t) Sc * 2 * F), hbuf = A<float>((size_t) Sc * F), ybuf = A<float>((size_t) Sc * C);
         dgu = A<float>((size_t) Sc * 2 * F), dhu = A<float>((size_t) Sc * F);
@@ -608,7 +609,7 @@ struct Trainer::Impl {
         l2clip_fwd(kc, nullptr, T, c.KV, c.D, c.qk_clip, nullptr, kcl, s);
         rms_fwd(vc, nullptr, T * c.KV, c.D, c.eps, vn, s);
         l2clip_fwd(r, Ly.r_clip, T, c.H, c.d_rel, c.rel_clip, tp, rc, s);
-        attn_fwd(ashape(Ly), qc, kcl, vn, rc, sink, Ly.rel_proj, o_, ascr, o.q_chunk, s);
+        attn_fwd(ashape(Ly), qc, kcl, vn, rc, sink, Ly.rel_proj, o_, ascr, o.q_chunk, s, alse);
         sig_gate_fwd(o_, gate, (size_t) T * HD, og, s);
         qgemm(Ly.wo, false, og, HD, nullptr, T, araw, C, nullptr, 0.0f, s);
         lora_f(l, kLoraO, og, HD, araw, C);
@@ -680,7 +681,7 @@ struct Trainer::Impl {
         lora_b(l, kLoraO, og, HD, d_araw, C, d_og, HD);
         sig_gate_bwd(o_, gate, d_og, (size_t) T * HD, d_o, d_gate, s);
         attn_bwd(ashape(Ly), qc, kcl, vn, rc, sink, Ly.rel_proj, d_o, d_qc, d_kcl, d_vn, d_rc, d_sink, ascr, o.q_chunk,
-                 s);
+                 s, alse);
         const float* tp = Ly.sliding ? nullptr : tau;
         l2clip_bwd(q, Ly.q_clip, d_qc, T, c.H, c.D, c.qk_clip, tp, d_q, false, s);
         l2clip_bwd(kc, nullptr, d_kcl, T, c.KV, c.D, c.qk_clip, nullptr, d_kc, false, s);

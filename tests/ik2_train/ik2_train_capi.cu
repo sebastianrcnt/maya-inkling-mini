@@ -142,12 +142,23 @@ void ik2t_loop_gate_bwd(unsigned long long x, unsigned long long m, unsigned lon
     loop_gate_bwd(P<float>(x), P<float>(m), P<float>(D), P<float>(F), P<float>(G), T, C, R, eps, P<float>(dy),
                   P<float>(dx), P<float>(dm), scratch(loop_gate_scratch(T, C, R)), nullptr);
 }
+// the fused attention's log-sum-exp between ik2t_attn_fwd and ik2t_attn_bwd (same shapes)
+float* attn_lse(int T, int H) {
+    static float* p = nullptr;
+    static size_t n = 0;
+    if ((size_t) T * H > n) {
+        if (p) cudaFree(p);
+        n = (size_t) T * H;
+        cudaMalloc(&p, n * 4);
+    }
+    return p;
+}
 void ik2t_attn_fwd(int T, int H, int KV, int D, int d_rel, int extent, int window, float qk_scale, int q_chunk,
                    unsigned long long q, unsigned long long k, unsigned long long v, unsigned long long r,
                    unsigned long long sink, unsigned long long proj, unsigned long long o) {
     const AttnShape a{T, H, KV, D, d_rel, extent, window, qk_scale};
     attn_fwd(a, P<float>(q), P<float>(k), P<float>(v), P<float>(r), P<float>(sink), P<float>(proj), P<float>(o),
-             scratch(attn_scratch(a, q_chunk)), q_chunk, nullptr);
+             scratch(attn_scratch(a, q_chunk)), q_chunk, nullptr, attn_lse(T, H));
 }
 void ik2t_attn_bwd(int T, int H, int KV, int D, int d_rel, int extent, int window, float qk_scale, int q_chunk,
                    unsigned long long q, unsigned long long k, unsigned long long v, unsigned long long r,
@@ -156,7 +167,7 @@ void ik2t_attn_bwd(int T, int H, int KV, int D, int d_rel, int extent, int windo
     const AttnShape a{T, H, KV, D, d_rel, extent, window, qk_scale};
     attn_bwd(a, P<float>(q), P<float>(k), P<float>(v), P<float>(r), P<float>(sink), P<float>(proj), P<float>(dout),
              P<float>(dq), P<float>(dk), P<float>(dv), P<float>(dr), P<float>(dsink), scratch(attn_scratch(a, q_chunk)),
-             q_chunk, nullptr);
+             q_chunk, nullptr, attn_lse(T, H));
 }
 void ik2t_route_fwd(unsigned long long logits, unsigned long long bias, int T, int E, int K, float scale,
                     unsigned long long top, unsigned long long w) {

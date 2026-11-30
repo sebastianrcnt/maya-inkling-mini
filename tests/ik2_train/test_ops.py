@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import argparse
 import math
+import os
 import sys
 
 import numpy as np
@@ -26,6 +27,7 @@ PEAK = [0]
 
 
 TOL_SCALE = 1.0   # (test_e2e / test_pack: 10 with the tensor-core GEMM, ik2t.TOL_X)
+ATT_TOL = 100.0 if os.environ.get("IK2_TRAIN_TF32", "0") not in ("", "0") else 1.0   # (fast mode: TF32 attention, fused)
 
 
 def check(name, got, ref, tol=2e-5):
@@ -253,11 +255,11 @@ def test_attention(L, rng):
         Q, K_, V, Rr, Sk = (leaf(a) for a in (q, k, v, r, sink))
         o = R.attention_core(Q, K_, V, Rr, Sk, t64(proj), window, extent)
         g = grads(o, [Q, K_, V, Rr, Sk], t64(dout).reshape(T, H * D))
-        check(f"attn fwd {name}", L.get(po, (T, H * D)), o)
+        check(f"attn fwd {name}", L.get(po, (T, H * D)), o, 2e-5 * ATT_TOL)
         for nm, pp, gg, shp in [("dq", pdq, g[0], (T, H, D)), ("dk", pdk, g[1], (T, KV, D)),
                                 ("dv", pdv, g[2], (T, KV, D)), ("dr", pdr, g[3], (T, H, dr)),
                                 ("dsink", pds, g[4], (T, H))]:
-            check(f"attn bwd {nm} {name}", L.get(pp, shp), gg, 3e-5)
+            check(f"attn bwd {nm} {name}", L.get(pp, shp), gg, 3e-5 * ATT_TOL)
 
 
 def test_sig_gate(L, rng):
