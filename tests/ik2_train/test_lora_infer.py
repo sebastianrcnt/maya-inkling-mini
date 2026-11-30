@@ -57,7 +57,10 @@ def engine(exe, args, env=None, stdin=None, timeout=1800):
     cmd = ["docker", "run", "--rm", "-i", "--gpus", f"device={GPU}", "--user", "1000:1000", "-e", "HOME=/tmp",
            "-v", f"{ROOT}:/w", "-v", f"{REF}:/ref:ro", "-v", f"{MODELS}:/models:ro", "-v", f"{WORK}:/t",
            "-w", "/w"]
-    for k, v in (env or {}).items():
+    env = dict(env or {})
+    if os.environ.get("IK2_PREFILL_I8"):   # (production sets it: the INT8 prefill experts - run the test both ways)
+        env.setdefault("IK2_PREFILL_I8", os.environ["IK2_PREFILL_I8"])
+    for k, v in env.items():
         cmd += ["-e", f"{k}={v}"]
     for i, a in enumerate(args):   # (--dump DIR: the engine writes into it, it does not make it)
         if a == "--dump":
