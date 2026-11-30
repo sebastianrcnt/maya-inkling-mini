@@ -249,7 +249,8 @@ def test_attention(L, rng):
     for name, T, H, KV, D, dr, window, extent, qc in [
             ("sliding GQA 3:1, window 64, extent 64, q_chunk 48", 200, 6, 2, 128, 16, 64, 64, 48),
             ("full GQA 3:1, extent 50, q_chunk 64", 150, 6, 2, 128, 16, 1 << 30, 50, 64),
-            ("sliding window 1024 chunk 256 (Mini's)", 300, 3, 1, 128, 16, 1024, 1024, 256)]:
+            ("sliding window 1024 chunk 256 (Mini's)", 300, 3, 1, 128, 16, 1024, 1024, 256),
+            ("sliding window 1024 chunk 1024, T 1300", 1300, 4, 1, 128, 16, 1024, 1024, 1024)]:
         qk = 22.6
         def unit(*s, n=qk):
             a = rng.standard_normal(s)

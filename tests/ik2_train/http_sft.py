@@ -2,6 +2,7 @@
 settings.  MODE=ref (the exact path) or fast (IK2_TRAIN_GEMM=bf16, IK2_TRAIN_TF32=1); JOB_ARGS passed to the job;
 OUT the job's JSON.  Synthetic data; numbers only."""
 import json
+from pathlib import Path
 import os
 import pathlib
 import shlex
@@ -59,6 +60,8 @@ def main():
                            + shlex.split(os.environ.get("JOB_ARGS", "")))
         print(f"job rc={r.returncode}", flush=True)
     finally:
+        lg = subprocess.run(["docker", "logs", "--tail", "200", NAME], capture_output=True, text=True)
+        Path(os.environ["OUT"] + ".log").write_text(lg.stdout + lg.stderr)   # (this test server: synthetic data only)
         subprocess.run(["docker", "rm", "-f", NAME], capture_output=True)
 
 
