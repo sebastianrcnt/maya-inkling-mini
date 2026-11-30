@@ -280,6 +280,7 @@ std::string train_resume(Model& M, TrainJob& J, int T) {
     o.T = T;
     o.ckpt_host = !(getenv("IK2_TRAIN_CKPT") && std::string(getenv("IK2_TRAIN_CKPT")) == "vram");
     if (g_train_preempt_on) o.cancel = &g_train_cancel;
+    if (const char* e = getenv("IK2_TRAIN_QCHUNK")) o.q_chunk = std::max(16, std::atoi(e));
     g_tres = &J;
     try {
         J.trn = std::make_unique<tr::Trainer>(g_tview, J.lc, o, g_s);

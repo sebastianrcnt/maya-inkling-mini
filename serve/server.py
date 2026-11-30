@@ -3424,7 +3424,7 @@ class Service:
                 raise ValueError(f"{key}: a number in {lo} .. {hi}")
             return kind(v)
         rank = num("rank", 16, 1, 256, int)
-        alpha, max_len = num("alpha", rank, 1e-3, 1e4), num("max_len", 2048, 64, 32768, int)
+        alpha, max_len = num("alpha", rank, 1e-3, 1e4), num("max_len", 4096, 64, 32768, int)   # (rows of 4096: packed)
         sites = req.get("sites", "qkvof")
         if isinstance(sites, list):
             sites = "".join({"q": "q", "k": "k", "v": "v", "o": "o", "ffn": "f", "f": "f"}.get(s, "?") for s in sites)

@@ -1441,6 +1441,21 @@ void sgemm(bool ta, bool tb, int M, int N, int K, float alpha, const float* A, i
     TCB(cublasSgemm(h, tb ? CUBLAS_OP_T : CUBLAS_OP_N, ta ? CUBLAS_OP_T : CUBLAS_OP_N, N, M, K, &alpha, B, ldb, A, lda,
                     &beta, Cm, ldc));
 }
+// `batch` GEMMs as sgemm's, operand i at A + i sa, B + i sb, C + i sc (each its own C: sc covers it)
+void sgemm_batched(bool ta, bool tb, int M, int N, int K, float alpha, const float* A, int lda, long long sa,
+                   const float* B, int ldb, long long sb, float beta, float* Cm, int ldc, long long sc, int batch,
+                   cudaStream_t s) {
+    if (M <= 0 || N <= 0 || batch <= 0) return;
+    if (K <= 0 || batch == 1) {
+        for (int i = 0; i < batch; ++i)
+            sgemm(ta, tb, M, N, K, alpha, A + i * sa, lda, B + i * sb, ldb, beta, Cm + i * sc, ldc, s);
+        return;
+    }
+    cublasHandle_t h = blas();
+    TCB(cublasSetStream(h, s));
+    TCB(cublasSgemmStridedBatched(h, tb ? CUBLAS_OP_T : CUBLAS_OP_N, ta ? CUBLAS_OP_T : CUBLAS_OP_N, N, M, K, &alpha,
+                                  B, ldb, sb, A, lda, sa, &beta, Cm, ldc, sc, batch));
+}
 
 size_t loop_gate_scratch(int T, int C, int R) { return (size_t) T * (4 * R + 4 * C + 2); }
 namespace {
@@ -1491,7 +1506,7 @@ void loop_gate_bwd(const float* x, const float* m, const float* D, const float* 
 size_t attn_scratch(const AttnShape& a, int q_chunk) {
     const int GQA = a.H / a.KV, Tq = std::min(q_chunk, a.T);
     const int nk = a.window >= a.T ? a.T : std::min(a.T, a.window + Tq - 1);
-    return (size_t) GQA * Tq * nk * 2 + (size_t) GQA * Tq;
+    return (size_t) GQA * Tq * nk * 2 + (size_t) GQA * Tq + (size_t) 2 * GQA * Tq * a.D;   // (+ the stacked q, dout)
 }
 namespace {
 ChunkRows chunk_rows(const AttnShape& a, int t0, int Tq, int g) {
@@ -1513,17 +1528,13 @@ void attn_fwd(const AttnShape& a, const float* q, const float* k, const float* v
         for (int g = 0; g < a.KV; ++g) {
             const ChunkRows cr = chunk_rows(a, t0, Tq, g);
             float* L = scratch;
-            for (int j = 0; j < GQA; ++j) {
-                const int h = g * GQA + j;
-                sgemm(false, true, Tq, cr.nk, a.D, 1.0f, q + (size_t) t0 * HD + h * a.D, HD,
-                      k + (size_t) cr.k0 * KD + g * a.D, KD, 0.0f, L + (size_t) j * Tq * cr.nk, cr.nk, s);
-            }
+            const int h0 = g * GQA;   // (the group's heads, one batched call each: head j's q / o columns at j D)
+            sgemm_batched(false, true, Tq, cr.nk, a.D, 1.0f, q + (size_t) t0 * HD + h0 * a.D, HD, a.D,
+                          k + (size_t) cr.k0 * KD + g * a.D, KD, 0, 0.0f, L, cr.nk, (long long) Tq * cr.nk, GQA, s);
             attn_probs_kernel<<<GQA * Tq, 256, 0, s>>>(cr, L, r, sink, proj, nullptr);
-            for (int j = 0; j < GQA; ++j) {
-                const int h = g * GQA + j;
-                sgemm(false, false, Tq, a.D, cr.nk, 1.0f, L + (size_t) j * Tq * cr.nk, cr.nk,
-                      v + (size_t) cr.k0 * KD + g * a.D, KD, 0.0f, o + (size_t) t0 * HD + h * a.D, HD, s);
-            }
+            sgemm_batched(false, false, Tq, a.D, cr.nk, 1.0f, L, cr.nk, (long long) Tq * cr.nk,
+                          v + (size_t) cr.k0 * KD + g * a.D, KD, 0, 0.0f, o + (size_t) t0 * HD + h0 * a.D, HD, a.D,
+                          GQA, s);
         }
     }
 }
@@ -1533,34 +1544,35 @@ void attn_bwd(const AttnShape& a, const float* q, const float* k, const float* v
     const int HD = a.H * a.D, KD = a.KV * a.D, GQA = a.H / a.KV;
     zero(dk, (size_t) a.T * KD, s);
     zero(dv, (size_t) a.T * KD, s);
-    const size_t half = (attn_scratch(a, q_chunk) - (size_t) GQA * std::min(q_chunk, a.T)) / 2;
+    const size_t half = (attn_scratch(a, q_chunk) - (size_t) GQA * std::min(q_chunk, a.T) * (1 + 2 * (size_t) a.D)) / 2;
     for (int t0 = 0; t0 < a.T; t0 += q_chunk) {
         const int Tq = std::min(q_chunk, a.T - t0);
         for (int g = 0; g < a.KV; ++g) {
             const ChunkRows cr = chunk_rows(a, t0, Tq, g);
             float *P = scratch, *dP = scratch + half, *ps = scratch + 2 * half;
+            float* qs = ps + (size_t) GQA * std::min(q_chunk, a.T);   // (the group's q rows stacked: [GQA Tq][D])
+            float* ds = qs + (size_t) GQA * Tq * a.D;                  // (and dout's)
             const float* Kg = k + (size_t) cr.k0 * KD + g * a.D;
             const float* Vg = v + (size_t) cr.k0 * KD + g * a.D;
-            for (int j = 0; j < GQA; ++j) {
-                const int h = g * GQA + j;
-                sgemm(false, true, Tq, cr.nk, a.D, 1.0f, q + (size_t) t0 * HD + h * a.D, HD, Kg, KD, 0.0f,
-                      P + (size_t) j * Tq * cr.nk, cr.nk, s);
-                sgemm(false, true, Tq, cr.nk, a.D, 1.0f, dout + (size_t) t0 * HD + h * a.D, HD, Vg, KD, 0.0f,
-                      dP + (size_t) j * Tq * cr.nk, cr.nk, s);
-            }
+            const int h0 = g * GQA;
+            const long long LS = (long long) Tq * cr.nk;
+            sgemm_batched(false, true, Tq, cr.nk, a.D, 1.0f, q + (size_t) t0 * HD + h0 * a.D, HD, a.D, Kg, KD, 0, 0.0f,
+                          P, cr.nk, LS, GQA, s);
+            sgemm_batched(false, true, Tq, cr.nk, a.D, 1.0f, dout + (size_t) t0 * HD + h0 * a.D, HD, a.D, Vg, KD, 0,
+                          0.0f, dP, cr.nk, LS, GQA, s);
             attn_probs_kernel<<<GQA * Tq, 256, 0, s>>>(cr, P, r, sink, proj, ps);
             attn_dlogits_kernel<<<GQA * Tq, 256, 0, s>>>(cr, P, dP, ps, proj, dr, dsink);
+            sgemm_batched(false, false, Tq, a.D, cr.nk, 1.0f, dP, cr.nk, LS, Kg, KD, 0, 0.0f,
+                          dq + (size_t) t0 * HD + h0 * a.D, HD, a.D, GQA, s);
+            // dk += sum_j dL_j^T q_j and dv += sum_j P_j^T dout_j: one GEMM each over the heads' rows stacked
             for (int j = 0; j < GQA; ++j) {
-                const int h = g * GQA + j;
-                const float* Pj = P + (size_t) j * Tq * cr.nk;
-                const float* dLj = dP + (size_t) j * Tq * cr.nk;
-                sgemm(false, false, Tq, a.D, cr.nk, 1.0f, dLj, cr.nk, Kg, KD, 0.0f, dq + (size_t) t0 * HD + h * a.D,
-                      HD, s);
-                sgemm(true, false, cr.nk, a.D, Tq, 1.0f, dLj, cr.nk, q + (size_t) t0 * HD + h * a.D, HD, 1.0f,
-                      dk + (size_t) cr.k0 * KD + g * a.D, KD, s);
-                sgemm(true, false, cr.nk, a.D, Tq, 1.0f, Pj, cr.nk, dout + (size_t) t0 * HD + h * a.D, HD, 1.0f,
-                      dv + (size_t) cr.k0 * KD + g * a.D, KD, s);
+                copy_rows(q + (size_t) t0 * HD + (h0 + j) * a.D, HD, Tq, a.D, qs + (size_t) j * Tq * a.D, a.D, s);
+                copy_rows(dout + (size_t) t0 * HD + (h0 + j) * a.D, HD, Tq, a.D, ds + (size_t) j * Tq * a.D, a.D, s);
             }
+            sgemm(true, false, cr.nk, a.D, GQA * Tq, 1.0f, dP, cr.nk, qs, a.D, 1.0f, dk + (size_t) cr.k0 * KD + g * a.D,
+                  KD, s);
+            sgemm(true, false, cr.nk, a.D, GQA * Tq, 1.0f, P, cr.nk, ds, a.D, 1.0f, dv + (size_t) cr.k0 * KD + g * a.D,
+                  KD, s);
         }
     }
 }

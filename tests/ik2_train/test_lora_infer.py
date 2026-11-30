@@ -168,6 +168,7 @@ def main():
     T, frm = len(seq), len(q) + 1
     (WORK / "seq.txt").write_text(",".join(map(str, seq)))
     new, ref, trn = "/w/build/maya-ik2", "/ref/build/maya-ik2", "/w/build-train/maya-ik2-train"
+    new = os.environ.get("IK2_NEW_EXE", new)   # (IK2_NEW_EXE=/w/build-train/maya-ik2-train: the training build checked)
     tim = {}
 
     print("A  no adapter: this branch against the production build", flush=True)
