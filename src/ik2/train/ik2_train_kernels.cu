@@ -1099,23 +1099,63 @@ __global__ void conv4_bwd_dyn_kernel(const float* x, const float* dy, int heads,
 
 // ---- the attention residual, a block a token
 constexpr int kNqMax = 4;
+// the sums of v (slots i + kResMax k, k: 0 the norms, then NK q / dout groups of n) into red at the runtime layout
+// (i + n k) - each sum as block_sums forms it; with the slots at compile-time indices v stays in registers
+template <int NMAX, int NK>
+__device__ __forceinline__ void res_sums(const float* v, int n, float* sh, float* red) {
+    const int lane = threadIdx.x & 31, w = threadIdx.x >> 5, nw = blockDim.x >> 5;
+#pragma unroll
+    for (int x = 0; x < kResMax * (1 + NK); ++x) {
+        const int i = x % kResMax, kk = x / kResMax;
+        if (i >= n) continue;
+        const float y = warp_sum(v[x]);
+        if (lane == 0) sh[w * NMAX + kk * n + i] = y;
+    }
+    __syncthreads();
+    const int nv = n * (1 + NK);
+    for (int i = threadIdx.x; i < nv; i += blockDim.x) {
+        float x = 0.0f;
+        for (int j = 0; j < nw; ++j) x += sh[j * NMAX + i];
+        red[i] = x;
+    }
+    __syncthreads();
+}
+// NQ: nq at compile time (0: runtime, the register-unfriendly loop)
+template <int NQ>
 __global__ void attn_res_fwd_kernel(StatePtrs st, int n, const float* q, int nq, int T, int C, float eps, float* out) {
     const int t = blockIdx.x;
     __shared__ float sh[32 * 64];
     __shared__ float red[64];
     __shared__ float p[kNqMax][kResMax];
     __shared__ float rs[kResMax];
-    float v[kResMax + kNqMax * kResMax];
-    const int nv = n + nq * n;
-    for (int i = 0; i < nv; ++i) v[i] = 0.0f;
-    for (int c = threadIdx.x; c < C; c += blockDim.x) {
-        for (int i = 0; i < n; ++i) {
-            const float s = st.p[i][(size_t) t * C + c];
-            v[i] += s * s;
-            for (int j = 0; j < nq; ++j) v[n + j * n + i] += q[(size_t) j * C + c] * s;
+    if constexpr (NQ > 0) {
+        float v[kResMax * (1 + NQ)];
+#pragma unroll
+        for (int i = 0; i < kResMax * (1 + NQ); ++i) v[i] = 0.0f;
+        for (int c = threadIdx.x; c < C; c += blockDim.x) {
+#pragma unroll
+            for (int i = 0; i < kResMax; ++i)
+                if (i < n) {
+                    const float s = st.p[i][(size_t) t * C + c];
+                    v[i] += s * s;
+#pragma unroll
+                    for (int j = 0; j < NQ; ++j) v[kResMax * (1 + j) + i] += q[(size_t) j * C + c] * s;
+                }
         }
+        res_sums<64, NQ>(v, n, sh, red);
+    } else {
+        float v[kResMax + kNqMax * kResMax];
+        const int nv = n + nq * n;
+        for (int i = 0; i < nv; ++i) v[i] = 0.0f;
+        for (int c = threadIdx.x; c < C; c += blockDim.x) {
+            for (int i = 0; i < n; ++i) {
+                const float s = st.p[i][(size_t) t * C + c];
+                v[i] += s * s;
+                for (int j = 0; j < nq; ++j) v[n + j * n + i] += q[(size_t) j * C + c] * s;
+            }
+        }
+        block_sums<64>(v, nv, sh, red);
     }
-    block_sums<64>(v, nv, sh, red);
     if (threadIdx.x == 0) {
         for (int i = 0; i < n; ++i) rs[i] = rsqrtf(red[i] / C + eps);
         const float isc = rsqrtf((float) C);
@@ -1130,14 +1170,21 @@ __global__ void attn_res_fwd_kernel(StatePtrs st, int n, const float* q, int nq,
     __syncthreads();
     for (int c = threadIdx.x; c < C; c += blockDim.x) {
         float s[kResMax];
-        for (int i = 0; i < n; ++i) s[i] = st.p[i][(size_t) t * C + c] * rs[i];
-        for (int j = 0; j < nq; ++j) {
-            float a = 0.0f;
-            for (int i = 0; i < n; ++i) a += p[j][i] * s[i];
-            out[((size_t) j * T + t) * C + c] = a;
-        }
+#pragma unroll
+        for (int i = 0; i < kResMax; ++i)
+            if (i < n) s[i] = st.p[i][(size_t) t * C + c] * rs[i];
+#pragma unroll
+        for (int j = 0; j < (NQ ? NQ : kNqMax); ++j)
+            if (NQ || j < nq) {
+                float a = 0.0f;
+#pragma unroll
+                for (int i = 0; i < kResMax; ++i)
+                    if (i < n) a += p[j][i] * s[i];
+                out[((size_t) j * T + t) * C + c] = a;
+            }
     }
 }
+template <int NQ>
 __global__ void attn_res_bwd_kernel(StatePtrs st, int n, const float* q, int nq, int T, int C, float eps,
                                     const float* dout, GradPtrs gr) {
     const int t = blockIdx.x;
@@ -1146,20 +1193,40 @@ __global__ void attn_res_bwd_kernel(StatePtrs st, int n, const float* q, int nq,
     __shared__ float p[kNqMax][kResMax], da[kNqMax][kResMax];
     __shared__ float rs[kResMax], cdot[kResMax];
     // sums: |s_i|^2, q_j . st_i, dout_j . st_i
-    float v[kResMax + 2 * kNqMax * kResMax];
-    const int nv = n + 2 * nq * n;
-    for (int i = 0; i < nv; ++i) v[i] = 0.0f;
-    for (int c = threadIdx.x; c < C; c += blockDim.x) {
-        for (int i = 0; i < n; ++i) {
-            const float s = st.p[i][(size_t) t * C + c];
-            v[i] += s * s;
-            for (int j = 0; j < nq; ++j) {
-                v[n + j * n + i] += q[(size_t) j * C + c] * s;
-                v[n + nq * n + j * n + i] += dout[((size_t) j * T + t) * C + c] * s;
+    if constexpr (NQ > 0) {
+        float v[kResMax * (1 + 2 * NQ)];
+#pragma unroll
+        for (int i = 0; i < kResMax * (1 + 2 * NQ); ++i) v[i] = 0.0f;
+        for (int c = threadIdx.x; c < C; c += blockDim.x) {
+#pragma unroll
+            for (int i = 0; i < kResMax; ++i)
+                if (i < n) {
+                    const float s = st.p[i][(size_t) t * C + c];
+                    v[i] += s * s;
+#pragma unroll
+                    for (int j = 0; j < NQ; ++j) {
+                        v[kResMax * (1 + j) + i] += q[(size_t) j * C + c] * s;
+                        v[kResMax * (1 + NQ + j) + i] += dout[((size_t) j * T + t) * C + c] * s;
+                    }
+                }
+        }
+        res_sums<128, 2 * NQ>(v, n, sh, red);
+    } else {
+        float v[kResMax + 2 * kNqMax * kResMax];
+        const int nv = n + 2 * nq * n;
+        for (int i = 0; i < nv; ++i) v[i] = 0.0f;
+        for (int c = threadIdx.x; c < C; c += blockDim.x) {
+            for (int i = 0; i < n; ++i) {
+                const float s = st.p[i][(size_t) t * C + c];
+                v[i] += s * s;
+                for (int j = 0; j < nq; ++j) {
+                    v[n + j * n + i] += q[(size_t) j * C + c] * s;
+                    v[n + nq * n + j * n + i] += dout[((size_t) j * T + t) * C + c] * s;
+                }
             }
         }
+        block_sums<128>(v, nv, sh, red);
     }
-    block_sums<128>(v, nv, sh, red);
     if (threadIdx.x == 0) {
         const float isc = rsqrtf((float) C);
         for (int i = 0; i < n; ++i) rs[i] = rsqrtf(red[i] / C + eps), cdot[i] = 0.0f;
@@ -1182,11 +1249,16 @@ __global__ void attn_res_bwd_kernel(StatePtrs st, int n, const float* q, int nq,
     const float isc = rsqrtf((float) C);
     for (int c = threadIdx.x; c < C; c += blockDim.x) {
         float dq[kNqMax], qc[kNqMax];
-        for (int j = 0; j < nq; ++j) dq[j] = dout[((size_t) j * T + t) * C + c], qc[j] = q[(size_t) j * C + c] * isc;
-        for (int i = 0; i < n; ++i) {
-            if (!gr.p[i]) continue;
+#pragma unroll
+        for (int j = 0; j < (NQ ? NQ : kNqMax); ++j)
+            if (NQ || j < nq) dq[j] = dout[((size_t) j * T + t) * C + c], qc[j] = q[(size_t) j * C + c] * isc;
+#pragma unroll
+        for (int i = 0; i < kResMax; ++i) {
+            if (i >= n || !gr.p[i]) continue;
             float ds = 0.0f;
-            for (int j = 0; j < nq; ++j) ds += p[j][i] * dq[j] + da[j][i] * qc[j];
+#pragma unroll
+            for (int j = 0; j < (NQ ? NQ : kNqMax); ++j)
+                if (NQ || j < nq) ds += p[j][i] * dq[j] + da[j][i] * qc[j];
             const float x = st.p[i][(size_t) t * C + c];
             gr.p[i][(size_t) t * C + c] += rs[i] * ds - x * rs[i] * rs[i] * rs[i] * cdot[i] / C;
         }
@@ -1671,12 +1743,20 @@ void conv4_bwd(const float* x, const float* w, const float* dyn, int heads, int 
 void attn_res_fwd(const StatePtrs& st, int n, const float* q, int nq, int T, int C, float eps, float* out,
                   cudaStream_t s) {
     if (n > kResMax || nq > kNqMax || n + nq * n > 64) std::fprintf(stderr, "ik2_train: attn_res n %d nq %d\n", n, nq), std::abort();
-    if (T > 0) attn_res_fwd_kernel<<<T, 256, 0, s>>>(st, n, q, nq, T, C, eps, out);
+    if (T <= 0) return;
+    if (nq == 1) attn_res_fwd_kernel<1><<<T, 256, 0, s>>>(st, n, q, nq, T, C, eps, out);
+    else if (nq == 2) attn_res_fwd_kernel<2><<<T, 256, 0, s>>>(st, n, q, nq, T, C, eps, out);
+    else if (nq == 3) attn_res_fwd_kernel<3><<<T, 256, 0, s>>>(st, n, q, nq, T, C, eps, out);
+    else attn_res_fwd_kernel<0><<<T, 256, 0, s>>>(st, n, q, nq, T, C, eps, out);
 }
 void attn_res_bwd(const StatePtrs& st, int n, const float* q, int nq, int T, int C, float eps, const float* dout,
                   const GradPtrs& grads, cudaStream_t s) {
     if (n > kResMax || nq > kNqMax || n + 2 * nq * n > 128) std::fprintf(stderr, "ik2_train: attn_res n %d nq %d\n", n, nq), std::abort();
-    if (T > 0) attn_res_bwd_kernel<<<T, 256, 0, s>>>(st, n, q, nq, T, C, eps, dout, grads);
+    if (T <= 0) return;
+    if (nq == 1) attn_res_bwd_kernel<1><<<T, 256, 0, s>>>(st, n, q, nq, T, C, eps, dout, grads);
+    else if (nq == 2) attn_res_bwd_kernel<2><<<T, 256, 0, s>>>(st, n, q, nq, T, C, eps, dout, grads);
+    else if (nq == 3) attn_res_bwd_kernel<3><<<T, 256, 0, s>>>(st, n, q, nq, T, C, eps, dout, grads);
+    else attn_res_bwd_kernel<0><<<T, 256, 0, s>>>(st, n, q, nq, T, C, eps, dout, grads);
 }
 void sig_gate_fwd(const float* o, const float* g, size_t n, float* y, cudaStream_t s) {
     if (n) sig_gate_fwd_kernel<<<nblk(n), 256, 0, s>>>(o, g, n, y);
