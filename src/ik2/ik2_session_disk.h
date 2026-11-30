@@ -142,6 +142,15 @@ class Tier {
         cv_.notify_all();
         return last_id_;
     }
+    /// until every write asked for is done (the engine's QUIT)
+    void flush() {
+        uint64_t id;
+        {
+            std::lock_guard<std::mutex> g(mu_);
+            id = last_id_;
+        }
+        wait(id);
+    }
     /// until put's id is written (or given up)
     void wait(uint64_t id) {
         if (!id || !on()) return;

@@ -10565,6 +10565,7 @@ int main(int argc, char** argv) {
             in >> cmd;
             if (cmd == "QUIT") {
                 pop_dump();
+                disk.flush();   // (the sessions put aside reach the disk tier before the engine goes)
                 break;
             }
 #ifdef IK2_TRAIN
