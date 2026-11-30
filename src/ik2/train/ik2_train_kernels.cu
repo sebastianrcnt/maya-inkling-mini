@@ -2306,6 +2306,76 @@ __global__ __launch_bounds__(256) void attn_dlogits_lse_kernel(ChunkRows cr, flo
     if (threadIdx.x < DR) dr[((size_t) t * cr.H + h) * DR + threadIdx.x] = red[threadIdx.x];
     if (threadIdx.x == 0) dsink[(size_t) t * cr.H + h] = -expf(sink[(size_t) t * cr.H + h] - ls) * delta;
 }
+
+// the same with the relative bias as a table: rp[dist] = r . proj[dist] once a row (not per logit), and dr from the
+// row's dlogits laid out by distance (g[dist]) - extent <= kRelTab
+constexpr int kRelTab = 2048;
+template <int DR, int NPT>
+__global__ __launch_bounds__(256) void attn_dlogits_lse_tab_kernel(ChunkRows cr, float* L, float* dP, const float* lse,
+                                                                   const float* r, const float* sink,
+                                                                   const float* proj, float* dr, float* dsink) {
+    const int i = blockIdx.x, j = i / cr.Tq, t = cr.t0 + i % cr.Tq, h = cr.g * cr.GQA + j;
+    __shared__ float rr[DR];
+    __shared__ float rp[kRelTab], gd[kRelTab];
+    __shared__ float part[256];
+    if (threadIdx.x < DR) rr[threadIdx.x] = r[((size_t) t * cr.H + h) * DR + threadIdx.x];
+    const int ne = min(cr.extent, cr.window);
+    __syncthreads();
+    for (int d = threadIdx.x; d < ne; d += 256) {
+        const float* pr = proj + (size_t) d * DR;
+        float b = 0.0f;
+#pragma unroll
+        for (int x = 0; x < DR; ++x) b = fmaf(rr[x], pr[x], b);
+        rp[d] = b, gd[d] = 0.0f;
+    }
+    __syncthreads();
+    float* row = L + (size_t) i * cr.nk;
+    float* dp = dP + (size_t) i * cr.nk;
+    const float ls = lse[(size_t) t * cr.H + h];
+    float pv[NPT], dv[NPT], delta = 0.0f;
+#pragma unroll
+    for (int q = 0; q < NPT; ++q) {
+        const int c = threadIdx.x + 256 * q;
+        pv[q] = 0.0f, dv[q] = 0.0f;
+        if (c < cr.nk) {
+            const int dist = t - (cr.k0 + c);
+            if (dist >= 0 && dist < cr.window && (!cr.seg || cr.k0 + c >= cr.seg[t])) {
+                const float x = row[c] * cr.qk_scale + (dist < cr.extent ? rp[dist] : 0.0f);
+                pv[q] = expf(x - ls);
+            }
+            dv[q] = dp[c];
+            row[c] = pv[q];
+            delta += pv[q] * dv[q];
+        }
+    }
+    delta = block_sum(delta);
+#pragma unroll
+    for (int q = 0; q < NPT; ++q) {
+        const int c = threadIdx.x + 256 * q;
+        if (c < cr.nk) {
+            const float dl = pv[q] * (dv[q] - delta);
+            dp[c] = dl * cr.qk_scale;
+            const int dist = t - (cr.k0 + c);
+            if (dl != 0.0f && dist >= 0 && dist < ne) gd[dist] = dl;
+        }
+    }
+    __syncthreads();
+    // dr[d] = sum_dist gd[dist] proj[dist][d]: thread (d = tid % DR, lane of 256 / DR) a strided share, then summed
+    {
+        constexpr int NP = 256 / DR;
+        const int d = threadIdx.x % DR, pp = threadIdx.x / DR;
+        float a = 0.0f;
+        for (int x = pp; x < ne; x += NP) a = fmaf(gd[x], proj[(size_t) x * DR + d], a);
+        part[threadIdx.x] = a;
+        __syncthreads();
+        if (threadIdx.x < DR) {
+            float sum = 0.0f;
+            for (int y = 0; y < NP; ++y) sum += part[y * DR + threadIdx.x];
+            dr[((size_t) t * cr.H + h) * DR + threadIdx.x] = sum;
+        }
+    }
+    if (threadIdx.x == 0) dsink[(size_t) t * cr.H + h] = -expf(sink[(size_t) t * cr.H + h] - ls) * delta;
+}
 // fast mode (IK2_TRAIN_TF32=1): the attention GEMMs batched over a group's heads (dk, dv over their rows stacked);
 // otherwise one GEMM a head, as before - the exact path's bits unchanged
 bool attn_fast() {
@@ -2408,7 +2478,13 @@ void attn_bwd(const AttnShape& a, const float* q, const float* k, const float* v
                 }
             }
             if (fl && cr.nk <= 4096) {
-#define DLSE(D, N) attn_dlogits_lse_kernel<D, N><<<GQA * Tq, 256, 0, s>>>(cr, P, dP, lse, r, sink, proj, dr, dsink)
+                static const bool tab = !(getenv("IK2_TRAIN_RELTAB") && !std::atoi(getenv("IK2_TRAIN_RELTAB")));
+#define DLSE(D, N)                                                                                               \
+    do {                                                                                                         \
+        if (tab && std::min(cr.extent, cr.window) <= kRelTab)                                                    \
+            attn_dlogits_lse_tab_kernel<D, N><<<GQA * Tq, 256, 0, s>>>(cr, P, dP, lse, r, sink, proj, dr, dsink); \
+        else attn_dlogits_lse_kernel<D, N><<<GQA * Tq, 256, 0, s>>>(cr, P, dP, lse, r, sink, proj, dr, dsink);   \
+    } while (0)
                 if (a.d_rel == 16) {
                     if (cr.nk <= 1024) DLSE(16, 4);
                     else if (cr.nk <= 2048) DLSE(16, 8);
