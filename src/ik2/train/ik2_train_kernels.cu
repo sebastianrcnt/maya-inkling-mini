@@ -516,9 +516,9 @@ __global__ __launch_bounds__(256) void bgemm_kernel(int Nout, int Kd, const __nv
     constexpr int MT = BM / 32;   // (16-row m-tiles a warp: 8 warps as 2 x 4, warp tiles BM / 2 x 32)
     __nv_bfloat16* sm = (__nv_bfloat16*) smem;
     int r0, r1, mj = 0;
-    if (tile_x) mj = tile_x[3 * blockIdx.x], r0 = tile_x[3 * blockIdx.x + 1], r1 = tile_x[3 * blockIdx.x + 2];
-    else r0 = blockIdx.x * BM, r1 = min(M, r0 + BM);
-    const int n0 = blockIdx.y * QBN2;
+    if (tile_x) mj = tile_x[3 * blockIdx.y], r0 = tile_x[3 * blockIdx.y + 1], r1 = tile_x[3 * blockIdx.y + 2];
+    else r0 = blockIdx.y * BM, r1 = min(M, r0 + BM);
+    const int n0 = blockIdx.x * QBN2;   // (x: the column tiles - a row tile's blocks run together, its A and its group's weights read from L2)
     const __nv_bfloat16* Bsrc[2] = {Bh + (size_t) mj * bstride, NB == 2 ? Bl + (size_t) mj * bstride : nullptr};
     const __nv_bfloat16* Asrc[2] = {Ah, Al};
     const int tid = threadIdx.x, lane = tid & 31, warp = tid >> 5;
@@ -626,6 +626,159 @@ void bgemm_launch(dim3 grid, int Nout, int Kd, const __nv_bfloat16* Ah, const __
     }
     bgemm_kernel<NS, NB, BM><<<grid, 256, sm, s>>>(Nout, Kd, Ah, Al, Bh, Bl, bstride, tx, M, Cm, ldc, alpha, beta);
 }
+
+// ---- NVFP4 weights decoded inside the GEMM (IK2_TRAIN_QFUSE=1, the default): each stage copies the tile's raw blocks
+// (k-steps of 64: one NVFP4 block a row; transposed, 64 rows of W x two blocks) with cp.async, decodes them to BF16 in
+// shared memory and runs the same m16n8k16 sums as bgemm_kernel in the same order - the same bits, without the decoded
+// copy's write and reads.  tiles: (expert, r0, r1); wp: the dense weight (no tiles)
+constexpr int FBK = 64, FAP = FBK + 8, FRAW = 4608;   // (raw bytes a stage: 128 rows x 36, or 64 rows x 72)
+__device__ __forceinline__ void cp4(void* dst, const void* src) {
+    const unsigned d = (unsigned) __cvta_generic_to_shared(dst);
+    asm volatile("cp.async.ca.shared.global [%0], [%1], 4;\n" ::"r"(d), "l"(src));
+}
+template <int NS, int BM, bool TR>
+__global__ __launch_bounds__(256) void fp4gemm_kernel(int Nout, int Kd, const __nv_bfloat16* __restrict__ Ah,
+                                                      const __nv_bfloat16* __restrict__ Al, const uint8_t* const* base,
+                                                      const uint8_t* wp, size_t rb, const int* tile_x, int M,
+                                                      float* Cm, int ldc, const float* __restrict__ alpha, float beta) {
+    extern __shared__ __align__(16) unsigned char smem[];
+    constexpr int SA = NS * BM * FAP;   // (bf16 values of A a stage)
+    constexpr int MT = BM / 32;
+    __nv_bfloat16* sA = (__nv_bfloat16*) smem;                           // [2][NS][BM][FAP]
+    uint8_t* raw = smem + (size_t) 2 * SA * 2;                            // [2][FRAW]
+    __nv_bfloat16* sB = (__nv_bfloat16*) (raw + 2 * FRAW);                // [128][FAP]
+    int r0, r1;
+    const uint8_t* W = wp;
+    if (tile_x) W = base[tile_x[3 * blockIdx.y]], r0 = tile_x[3 * blockIdx.y + 1], r1 = tile_x[3 * blockIdx.y + 2];
+    else r0 = blockIdx.y * BM, r1 = min(M, r0 + BM);
+    const int n0 = blockIdx.x * QBN2;
+    const __nv_bfloat16* Asrc[2] = {Ah, Al};
+    const int tid = threadIdx.x, lane = tid & 31, warp = tid >> 5;
+    const int wm = (warp >> 2) * (BM / 2), wn = (warp & 3) * 32, g = lane >> 2, t4 = lane & 3;
+    auto load = [&](int st, int k0) {
+        __nv_bfloat16* sa = sA + (size_t) st * SA;
+#pragma unroll
+        for (int h = 0; h < BM / 32; ++h) {
+            const int i = tid + 256 * h, row = i >> 3, c8 = i & 7;
+            const bool ok = r0 + row < r1;
+            const size_t ro = (size_t) (ok ? r0 + row : r0) * Kd + k0 + c8 * 8;
+#pragma unroll
+            for (int q = 0; q < NS; ++q) cp16(sa + ((size_t) q * BM + row) * FAP + c8 * 8, Asrc[q] + ro, ok);
+        }
+        uint8_t* rw = raw + st * FRAW;
+        for (int i = tid; i < FRAW / 4; i += 256) {
+            const uint8_t* src;
+            if constexpr (!TR) src = W + (size_t) (n0 + i / 9) * rb + (size_t) (k0 / 64) * 36 + 4 * (i % 9);
+            else src = W + (size_t) (k0 + i / 18) * rb + (size_t) (n0 / 64) * 36 + 4 * (i % 18);
+            cp4(rw + 4 * i, src);
+        }
+        asm volatile("cp.async.commit_group;\n" ::);
+    };
+    auto decode = [&](int st) {
+        const uint8_t* rw = raw + st * FRAW;
+        float v[8];
+        __nv_bfloat16 hv[8], lv[8];
+        if constexpr (!TR) {
+            const int row = tid >> 1, c0 = (tid & 1) * 32;
+#pragma unroll
+            for (int j = 0; j < 32; j += 8) {
+                decode8<kTNVFP4>(rw + row * 36, nullptr, 0, 64, c0 + j, v);
+#pragma unroll
+                for (int t = 0; t < 8; ++t) split_bf16(v[t], hv[t], lv[t]);
+                *(uint4*) (sB + (size_t) row * FAP + c0 + j) = *(const uint4*) hv;
+            }
+        } else {
+            const int kr = tid >> 2, q = tid & 3, blk = q >> 1, c0 = (q & 1) * 32;
+#pragma unroll
+            for (int j = 0; j < 32; j += 8) {
+                decode8<kTNVFP4>(rw + kr * 72 + blk * 36, nullptr, 0, 64, c0 + j, v);
+#pragma unroll
+                for (int t = 0; t < 8; ++t) {
+                    split_bf16(v[t], hv[t], lv[t]);
+                    sB[(size_t) (q * 32 + j + t) * FAP + kr] = hv[t];
+                }
+            }
+        }
+    };
+    float acc[MT][4][4];
+#pragma unroll
+    for (int i = 0; i < MT; ++i)
+#pragma unroll
+        for (int j = 0; j < 4; ++j)
+#pragma unroll
+            for (int q = 0; q < 4; ++q) acc[i][j][q] = 0.0f;
+    const int nk = Kd / FBK;
+    load(0, 0);
+    for (int kt = 0; kt < nk; ++kt) {
+        if (kt + 1 < nk) {
+            load((kt + 1) & 1, (kt + 1) * FBK);
+            asm volatile("cp.async.wait_group 1;\n" ::);
+        } else {
+            asm volatile("cp.async.wait_group 0;\n" ::);
+        }
+        __syncthreads();
+        decode(kt & 1);
+        __syncthreads();
+        const __nv_bfloat16* sa = sA + (size_t) (kt & 1) * SA;
+#pragma unroll
+        for (int ks = 0; ks < FBK; ks += 16) {
+            uint32_t af[NS][MT][4], bf[4][2];
+#pragma unroll
+            for (int q = 0; q < NS; ++q)
+#pragma unroll
+                for (int mt = 0; mt < MT; ++mt) {
+                    const __nv_bfloat16* a0 = sa + ((size_t) q * BM + wm + mt * 16 + g) * FAP + ks + 2 * t4;
+                    af[q][mt][0] = *(const uint32_t*) a0;
+                    af[q][mt][1] = *(const uint32_t*) (a0 + 8 * FAP);
+                    af[q][mt][2] = *(const uint32_t*) (a0 + 8);
+                    af[q][mt][3] = *(const uint32_t*) (a0 + 8 * FAP + 8);
+                }
+#pragma unroll
+            for (int nt = 0; nt < 4; ++nt) {
+                const __nv_bfloat16* b0 = sB + (size_t) (wn + nt * 8 + g) * FAP + ks + 2 * t4;
+                bf[nt][0] = *(const uint32_t*) b0;
+                bf[nt][1] = *(const uint32_t*) (b0 + 8);
+            }
+#pragma unroll
+            for (int mt = 0; mt < MT; ++mt)
+#pragma unroll
+                for (int nt = 0; nt < 4; ++nt) {
+                    if constexpr (NS == 2) mma_bf16(acc[mt][nt], af[1][mt], bf[nt]);   // (lo hi; the weight's lo is 0)
+                    mma_bf16(acc[mt][nt], af[0][mt], bf[nt]);
+                }
+        }
+        __syncthreads();
+    }
+#pragma unroll
+    for (int mt = 0; mt < MT; ++mt)
+#pragma unroll
+        for (int h = 0; h < 2; ++h) {
+            const int row = r0 + wm + mt * 16 + g + 8 * h;
+            if (row >= r1) continue;
+            const float al = alpha ? alpha[row] : 1.0f;
+#pragma unroll
+            for (int nt = 0; nt < 4; ++nt)
+#pragma unroll
+                for (int q = 0; q < 2; ++q) {
+                    const int col = n0 + wn + nt * 8 + 2 * t4 + q;
+                    float* c = Cm + (size_t) row * ldc + col;
+                    const float v = acc[mt][nt][2 * h + q] * al;
+                    *c = beta == 0.0f ? v : beta * *c + v;
+                }
+        }
+}
+template <int NS, int BM, bool TR>
+void fp4gemm_launch(dim3 grid, int Nout, int Kd, const __nv_bfloat16* Ah, const __nv_bfloat16* Al,
+                    const uint8_t* const* base, const uint8_t* wp, size_t rb, const int* tx, int M, float* Cm, int ldc,
+                    const float* alpha, float beta, cudaStream_t s) {
+    const size_t sm = (size_t) 2 * NS * BM * FAP * 2 * 2 + 2 * FRAW + (size_t) QBN2 * FAP * 2;
+    static bool attr = false;
+    if (!attr) {
+        TCU(cudaFuncSetAttribute(fp4gemm_kernel<NS, BM, TR>, cudaFuncAttributeMaxDynamicSharedMemorySize, (int) sm));
+        attr = true;
+    }
+    fp4gemm_kernel<NS, BM, TR><<<grid, 256, sm, s>>>(Nout, Kd, Ah, Al, base, wp, rb, tx, M, Cm, ldc, alpha, beta);
+}
 size_t qk_scratch_bytes() {
     static const size_t b = (getenv("IK2_TRAIN_QSCRATCH_MB") ? (size_t) std::atol(getenv("IK2_TRAIN_QSCRATCH_MB"))
                                                              : (size_t) 384) << 20;
@@ -656,10 +809,44 @@ bool qgemm_fast(const QMat& W, bool trans, const uint8_t* const* base, const std
     if (!qbuf(g_qa, (size_t) rows * Kd * 2 * NS) || !qbuf(g_qb, per * (size_t) G)) return false;
     auto* ah = (__nv_bfloat16*) g_qa.p;
     auto* al = NS == 2 ? ah + (size_t) rows * Kd : nullptr;
+    const size_t rb = row_bytes(W.type, W.K);
     split_rows_kernel<<<rows, 256, 0, s>>>(A, lda, arow, Kd, ah, al);
+    static const int fuse = getenv("IK2_TRAIN_QFUSE") ? std::atoi(getenv("IK2_TRAIN_QFUSE")) : 1;
+    if (fuse && W.type == kTNVFP4 && Kd % FBK == 0) {
+        // the tiles merged to BM rows (one expert each), uploaded once; one launch
+        const int BMf = NS == 2 ? 64 : (fuse == 2 ? 64 : 128);
+        std::vector<int> tx;
+        for (size_t i = 0; i < tiles.size(); i += 3) {
+            const size_t n = tx.size();
+            if (n && tx[n - 3] == tiles[i] && tx[n - 1] == tiles[i + 1] && tiles[i + 2] - tx[n - 2] <= BMf)
+                tx[n - 1] = tiles[i + 2];
+            else tx.push_back(tiles[i]), tx.push_back(tiles[i + 1]), tx.push_back(tiles[i + 2]);
+        }
+        int* d = nullptr;
+        if (!tx.empty()) {
+            if (!qbuf(g_qi, tx.size() * 4)) return false;
+            d = (int*) g_qi.p;
+            TCU(cudaMemcpyAsync(d, tx.data(), tx.size() * 4, cudaMemcpyHostToDevice, s));
+        }
+        const dim3 grid((unsigned) (Nout / QBN2), (unsigned) (d ? tx.size() / 3 : (rows + BMf - 1) / BMf));
+        const auto* wp = (const uint8_t*) W.p;
+#define FG(ns, bm, tr) fp4gemm_launch<ns, bm, tr>(grid, Nout, Kd, ah, al, base, wp, rb, d, rows, Cm, ldc, alpha, beta, s)
+        if (NS == 2) {
+            if (trans) FG(2, 64, true);
+            else FG(2, 64, false);
+        } else if (BMf == 128) {
+            if (trans) FG(1, 128, true);
+            else FG(1, 128, false);
+        } else {
+            if (trans) FG(1, 64, true);
+            else FG(1, 64, false);
+        }
+#undef FG
+        TCU(cudaGetLastError());
+        return true;
+    }
     auto* bh = (__nv_bfloat16*) g_qb.p;
     auto* bl = NB == 2 ? bh + mat * G : nullptr;
-    const size_t rb = row_bytes(W.type, W.K);
     auto dequant = [&](const int* ids_d, int n) {
         const dim3 dg((unsigned) ((W.K + 63) / 64), (unsigned) ((W.N + 63) / 64), (unsigned) n);
 #define DQ(TY) dequant_bf16_kernel<TY><<<dg, 256, 0, s>>>((const uint8_t*) W.p, W.d, rb, base, ids_d, W.N, W.K, trans, bh, bl)
@@ -683,7 +870,7 @@ bool qgemm_fast(const QMat& W, bool trans, const uint8_t* const* base, const std
     }
     const int BM = bm_env == 64 || bm_env == 128 ? bm_env : rows >= 128 * n_groups ? 128 : 64;
     auto gemm = [&](const int* tx, int nt) {
-        const dim3 grid((unsigned) (tx ? nt : (rows + BM - 1) / BM), (unsigned) (Nout / QBN2));
+        const dim3 grid((unsigned) (Nout / QBN2), (unsigned) (tx ? nt : (rows + BM - 1) / BM));
 #define BG(a, b, m) bgemm_launch<a, b, m>(grid, Nout, Kd, ah, al, bh, bl, mat, tx, rows, Cm, ldc, alpha, beta, s)
         if (BM == 128) {
             if (NS == 2 && NB == 2) BG(2, 2, 128);
