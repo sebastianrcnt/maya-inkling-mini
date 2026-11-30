@@ -1,0 +1,1135 @@
+// src/ik2/train/ik2_train_kernels.cu - the training path's kernels: every op of Inkling 2's forward that lies between
+// the loss and the LoRA parameters, forward (as the backward recomputes it) and backward.  F32 throughout; the frozen
+// weights are read as the engine holds them and decoded in registers / shared memory, never stored decoded.
+// The derivations are in docs/ik2-lora-backward.md; tests/ik2_train/ holds each one to torch's float64 autograd.
+#include "ik2_train.cuh"
+
+#include <cublas_v2.h>
+#include <cuda_fp16.h>
+
+#include <algorithm>
+#include <cmath>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+
+namespace ik2::train {
+namespace {
+
+#define TCU(x)                                                                                                         \
+    do {                                                                                                               \
+        cudaError_t e_ = (x);                                                                                          \
+        if (e_ != cudaSuccess) {                                                                                       \
+            std::fprintf(stderr, "ik2_train: CUDA %s at %s:%d\n", cudaGetErrorString(e_), __FILE__, __LINE__);       \
+            std::abort();                                                                                              \
+        }                                                                                                              \
+    } while (0)
+#define TCB(x)                                                                                                         \
+    do {                                                                                                               \
+        cublasStatus_t e_ = (x);                                                                                       \
+        if (e_ != CUBLAS_STATUS_SUCCESS) {                                                                             \
+            std::fprintf(stderr, "ik2_train: cuBLAS %d at %s:%d\n", (int) e_, __FILE__, __LINE__);                     \
+            std::abort();                                                                                              \
+        }                                                                                                              \
+    } while (0)
+
+inline unsigned nblk(size_t n, int b = 256) { return (unsigned) ((n + b - 1) / b); }
+
+__device__ __forceinline__ float warp_sum(float v) {
+#pragma unroll
+    for (int o = 16; o > 0; o >>= 1) v += __shfl_xor_sync(0xffffffffu, v, o);
+    return v;
+}
+__device__ __forceinline__ float warp_max(float v) {
+#pragma unroll
+    for (int o = 16; o > 0; o >>= 1) v = fmaxf(v, __shfl_xor_sync(0xffffffffu, v, o));
+    return v;
+}
+// the sum over the block (blockDim a multiple of 32, <= 1024) of v, to every thread
+__device__ float block_sum(float v) {
+    __shared__ float sh[32];
+    __shared__ float res;
+    const int lane = threadIdx.x & 31, w = threadIdx.x >> 5, nw = blockDim.x >> 5;
+    v = warp_sum(v);
+    __syncthreads();
+    if (lane == 0) sh[w] = v;
+    __syncthreads();
+    if (w == 0) {
+        float x = lane < nw ? sh[lane] : 0.0f;
+        x = warp_sum(x);
+        if (lane == 0) res = x;
+    }
+    __syncthreads();
+    return res;
+}
+__device__ float block_max(float v) {
+    __shared__ float sh[32];
+    __shared__ float res;
+    const int lane = threadIdx.x & 31, w = threadIdx.x >> 5, nw = blockDim.x >> 5;
+    v = warp_max(v);
+    __syncthreads();
+    if (lane == 0) sh[w] = v;
+    __syncthreads();
+    if (w == 0) {
+        float x = lane < nw ? sh[lane] : -INFINITY;
+        x = warp_max(x);
+        if (lane == 0) res = x;
+    }
+    __syncthreads();
+    return res;
+}
+// n <= 128 sums at once over the block: v[i] (per thread) -> out[i] (shared, to every thread).  sh: [32][n] scratch.
+template <int NMAX>
+__device__ void block_sums(float* v, int n, float* sh, float* out) {
+    const int lane = threadIdx.x & 31, w = threadIdx.x >> 5, nw = blockDim.x >> 5;
+    for (int i = 0; i < n; ++i) {
+        const float x = warp_sum(v[i]);
+        if (lane == 0) sh[w * NMAX + i] = x;
+    }
+    __syncthreads();
+    for (int i = threadIdx.x; i < n; i += blockDim.x) {
+        float x = 0.0f;
+        for (int j = 0; j < nw; ++j) x += sh[j * NMAX + i];
+        out[i] = x;
+    }
+    __syncthreads();
+}
+
+// ---- weight decodes (ggml's arithmetic, as ik2_kernels.cu's decode_value)
+__host__ __device__ __forceinline__ float ue4m3(uint8_t x) {
+    const uint32_t e = (x >> 3) & 0xFu, m = x & 7u;
+    float norm_f;
+    const uint32_t bits = ((e + 119u) << 23) | (m << 20);
+#ifdef __CUDA_ARCH__
+    norm_f = __uint_as_float(bits);
+#else
+    std::memcpy(&norm_f, &bits, 4);
+#endif
+    const float sub_f = (float) m * 0x1.0p-10f;
+    const float v = (e == 0u) ? sub_f : norm_f;
+    return (x == 0x7Fu) ? 0.0f : v;
+}
+__host__ __device__ __forceinline__ float h2f_bits(uint16_t h) {
+#ifdef __CUDA_ARCH__
+    return __half2float(__ushort_as_half(h));
+#else
+    const uint32_t s = (h >> 15) & 1, e = (h >> 10) & 31, m = h & 1023;
+    float f;
+    if (e == 0) f = std::ldexp((float) m, -24);
+    else if (e == 31) f = m ? NAN : INFINITY;
+    else f = std::ldexp((float) (m | 1024), (int) e - 25);
+    return s ? -f : f;
+#endif
+}
+__host__ __device__ __forceinline__ float bf2f_bits(uint16_t b) {
+    const uint32_t u = (uint32_t) b << 16;
+#ifdef __CUDA_ARCH__
+    return __uint_as_float(u);
+#else
+    float f;
+    std::memcpy(&f, &u, 4);
+    return f;
+#endif
+}
+// value k of row `row` (rowp: the row's first byte; d: kTQ8P's scales)
+template <int TY>
+__host__ __device__ __forceinline__ float wval(const uint8_t* rowp, const uint16_t* d, int row, int K, int k) {
+    if constexpr (TY == kTF32) {
+        return ((const float*) rowp)[k];
+    } else if constexpr (TY == kTF16) {
+        return h2f_bits(((const uint16_t*) rowp)[k]);
+    } else if constexpr (TY == kTBF16) {
+        return bf2f_bits(((const uint16_t*) rowp)[k]);
+    } else if constexpr (TY == kTQ8_0) {
+        const uint8_t* b = rowp + (k >> 5) * 34;
+        return h2f_bits((uint16_t) (b[0] | (b[1] << 8))) * (float) (int8_t) b[2 + (k & 31)];
+    } else if constexpr (TY == kTNVFP4) {
+        const int8_t kv[16] = {0, 1, 2, 3, 4, 6, 8, 12, 0, -1, -2, -3, -4, -6, -8, -12};
+        const uint8_t* b = rowp + (k >> 6) * 36;
+        const int i = k & 63, sb = i >> 4, j = i & 15;
+        const uint8_t byte = b[4 + sb * 8 + (j & 7)];
+        return (float) kv[j < 8 ? (byte & 0xF) : (byte >> 4)] * ue4m3(b[sb]);
+    } else {   // kTQ8P
+        return h2f_bits(d[(size_t) row * (K >> 5) + (k >> 5)]) * (float) ((const int8_t*) rowp)[k];
+    }
+}
+
+// ---- the quantized GEMM: 64 x 64 output tiles, k-steps of 32, 256 threads of 4 x 4 outputs; the weight tile decoded
+// into shared memory as it is loaded (each value decoded once a tile, used 64 times)
+constexpr int QBM = 64, QBN = 64, QBK = 32;
+template <int TY, bool TRANS>
+__global__ __launch_bounds__(256) void qgemm_kernel(int WN, int WK, const uint8_t* wp, const uint16_t* wd, size_t rb,
+                                                    const uint8_t* const* base, const int* tile_g, const int* tile_r0,
+                                                    const int* tile_r1, int M, const float* __restrict__ A, int lda,
+                                                    const int* __restrict__ arow, float* Cm, int ldc,
+                                                    const float* __restrict__ alpha, float beta) {
+    const int Nout = TRANS ? WK : WN, Kd = TRANS ? WN : WK;
+    int r0, r1;
+    const uint8_t* W = wp;
+    if (tile_g) {
+        r0 = tile_r0[blockIdx.x], r1 = tile_r1[blockIdx.x];
+        W = base[tile_g[blockIdx.x]];
+    } else {
+        r0 = blockIdx.x * QBM, r1 = min(M, r0 + QBM);
+    }
+    const int n0 = blockIdx.y * QBN;
+    __shared__ float As[QBK][QBM + 1];
+    __shared__ float Bs[QBK][QBN + 1];
+    const int tid = threadIdx.x, tx = tid & 15, ty = tid >> 4;
+    float acc[4][4];
+#pragma unroll
+    for (int i = 0; i < 4; ++i)
+#pragma unroll
+        for (int j = 0; j < 4; ++j) acc[i][j] = 0.0f;
+    // this thread's A rows (column tid & 31 of the k-step, rows (tid >> 5) + 8 i)
+    const float* ap[8];
+    bool aok[8];
+#pragma unroll
+    for (int i = 0; i < 8; ++i) {
+        const int row = r0 + (tid >> 5) + 8 * i;
+        aok[i] = row < r1;
+        ap[i] = aok[i] ? A + (size_t) (arow ? arow[row] : row) * lda : A;
+    }
+    for (int k0 = 0; k0 < Kd; k0 += QBK) {
+        {
+            const int kk = tid & 31;
+            const bool kin = k0 + kk < Kd;
+#pragma unroll
+            for (int i = 0; i < 8; ++i) As[kk][(tid >> 5) + 8 * i] = (aok[i] && kin) ? __ldg(ap[i] + k0 + kk) : 0.0f;
+        }
+        if constexpr (!TRANS) {   // Bs[kk][nn] = W[n0 + nn][k0 + kk]
+            const int kk = tid & 31;
+#pragma unroll
+            for (int i = 0; i < 8; ++i) {
+                const int nn = (tid >> 5) + 8 * i, n = n0 + nn, k = k0 + kk;
+                Bs[kk][nn] = (n < Nout && k < Kd) ? wval<TY>(W + (size_t) n * rb, wd, n, WK, k) : 0.0f;
+            }
+        } else {   // Bs[kk][nn] = W[k0 + kk][n0 + nn]
+            const int nn = tid & 63;
+#pragma unroll
+            for (int i = 0; i < 8; ++i) {
+                const int kk = (tid >> 6) + 4 * i, n = n0 + nn, k = k0 + kk;
+                Bs[kk][nn] = (n < Nout && k < Kd) ? wval<TY>(W + (size_t) k * rb, wd, k, WK, n) : 0.0f;
+            }
+        }
+        __syncthreads();
+#pragma unroll 8
+        for (int kk = 0; kk < QBK; ++kk) {
+            float a[4], b[4];
+#pragma unroll
+            for (int i = 0; i < 4; ++i) a[i] = As[kk][ty + 16 * i];
+#pragma unroll
+            for (int j = 0; j < 4; ++j) b[j] = Bs[kk][tx + 16 * j];
+#pragma unroll
+            for (int i = 0; i < 4; ++i)
+#pragma unroll
+                for (int j = 0; j < 4; ++j) acc[i][j] = fmaf(a[i], b[j], acc[i][j]);
+        }
+        __syncthreads();
+    }
+#pragma unroll
+    for (int i = 0; i < 4; ++i) {
+        const int row = r0 + ty + 16 * i;
+        if (row >= r1) continue;
+        const float al = alpha ? alpha[row] : 1.0f;
+#pragma unroll
+        for (int j = 0; j < 4; ++j) {
+            const int col = n0 + tx + 16 * j;
+            if (col >= Nout) continue;
+            float* c = Cm + (size_t) row * ldc + col;
+            const float v = acc[i][j] * al;
+            *c = beta == 0.0f ? v : beta * *c + v;
+        }
+    }
+}
+
+template <bool TRANS>
+void qgemm_launch(const QMat& W, const uint8_t* const* base, const int* tg, const int* tr0, const int* tr1,
+                  int n_tiles, int M, const float* A, int lda, const int* arow, float* Cm, int ldc,
+                  const float* alpha, float beta, cudaStream_t s) {
+    const int Nout = TRANS ? W.K : W.N;
+    const dim3 grid(tg ? n_tiles : (unsigned) ((M + QBM - 1) / QBM), (unsigned) ((Nout + QBN - 1) / QBN));
+    if (grid.x == 0 || grid.y == 0) return;
+    const size_t rb = row_bytes(W.type, W.K);
+    const auto* wp = (const uint8_t*) W.p;
+#define QG(TY) qgemm_kernel<TY, TRANS><<<grid, 256, 0, s>>>(W.N, W.K, wp, W.d, rb, base, tg, tr0, tr1, M, A, lda, \
+                                                            arow, Cm, ldc, alpha, beta)
+    switch (W.type) {
+        case kTF32: QG(kTF32); break;
+        case kTF16: QG(kTF16); break;
+        case kTBF16: QG(kTBF16); break;
+        case kTQ8_0: QG(kTQ8_0); break;
+        case kTNVFP4: QG(kTNVFP4); break;
+        case kTQ8P: QG(kTQ8P); break;
+        default: std::fprintf(stderr, "ik2_train: qgemm type %d\n", W.type), std::abort();
+    }
+#undef QG
+    TCU(cudaGetLastError());
+}
+
+// ---- row ops
+__global__ void rms_fwd_kernel(const float* x, const float* w, int D, float eps, float* y) {
+    const float* xr = x + (size_t) blockIdx.x * D;
+    float ss = 0.0f;
+    for (int i = threadIdx.x; i < D; i += blockDim.x) ss += xr[i] * xr[i];
+    const float rs = rsqrtf(block_sum(ss) / D + eps);
+    float* yr = y + (size_t) blockIdx.x * D;
+    for (int i = threadIdx.x; i < D; i += blockDim.x) yr[i] = xr[i] * rs * (w ? w[i] : 1.0f);
+}
+__global__ void rms_bwd_kernel(const float* x, const float* w, const float* dy, int D, float eps, float* dx, bool acc) {
+    const size_t o = (size_t) blockIdx.x * D;
+    float ss = 0.0f, dot = 0.0f;
+    for (int i = threadIdx.x; i < D; i += blockDim.x) {
+        const float xi = x[o + i], g = dy[o + i] * (w ? w[i] : 1.0f);
+        ss += xi * xi, dot += g * xi;
+    }
+    ss = block_sum(ss);
+    dot = block_sum(dot);
+    const float rs = rsqrtf(ss / D + eps), c = rs * rs * rs * dot / D;
+    for (int i = threadIdx.x; i < D; i += blockDim.x) {
+        const float g = dy[o + i] * (w ? w[i] : 1.0f), v = rs * g - x[o + i] * c;
+        dx[o + i] = acc ? dx[o + i] + v : v;
+    }
+}
+
+// a warp a group
+__global__ void l2clip_fwd_kernel(const float* x, const float* scale, int rows, int G, int D, float th,
+                                  const float* tau, float* y) {
+    const int warp = (blockIdx.x * blockDim.x + threadIdx.x) >> 5, lane = threadIdx.x & 31;
+    if (warp >= rows * G) return;
+    const int row = warp / G, g = warp % G;
+    const float* xr = x + (size_t) warp * D;
+    const float* sc = scale ? scale + (size_t) g * D : nullptr;
+    float ss = 0.0f;
+    for (int i = lane; i < D; i += 32) {
+        const float v = xr[i] * (sc ? sc[i] : 1.0f);
+        ss += v * v;
+    }
+    const float n = sqrtf(warp_sum(ss));
+    const float c = fminf(1.0f, th / (n + 1e-6f)) * (tau ? tau[row] : 1.0f);
+    for (int i = lane; i < D; i += 32) y[(size_t) warp * D + i] = xr[i] * (sc ? sc[i] : 1.0f) * c;
+}
+__global__ void l2clip_bwd_kernel(const float* x, const float* scale, const float* dy, int rows, int G, int D,
+                                  float th, const float* tau, float* dx, bool acc) {
+    const int warp = (blockIdx.x * blockDim.x + threadIdx.x) >> 5, lane = threadIdx.x & 31;
+    if (warp >= rows * G) return;
+    const int row = warp / G, g = warp % G;
+    const size_t o = (size_t) warp * D;
+    const float* sc = scale ? scale + (size_t) g * D : nullptr;
+    float ss = 0.0f, vd = 0.0f;
+    for (int i = lane; i < D; i += 32) {
+        const float v = x[o + i] * (sc ? sc[i] : 1.0f);
+        ss += v * v, vd += v * dy[o + i];
+    }
+    const float n = sqrtf(warp_sum(ss));
+    vd = warp_sum(vd);
+    const float t = tau ? tau[row] : 1.0f, ne = n + 1e-6f;
+    const bool clipped = th / ne < 1.0f;
+    const float a = clipped ? t * th / ne : t, b = clipped ? t * th * vd / (n * ne * ne) : 0.0f;
+    for (int i = lane; i < D; i += 32) {
+        const float s = sc ? sc[i] : 1.0f, v = x[o + i] * s;
+        const float r = (a * dy[o + i] - b * v) * s;
+        dx[o + i] = acc ? dx[o + i] + r : r;
+    }
+}
+__global__ void log_tau_kernel(int T, int pos0, float alpha, float n_floor, float* tau) {
+    const int t = blockIdx.x * blockDim.x + threadIdx.x;
+    if (t < T) tau[t] = 1.0f + alpha * logf(fmaxf(1.0f, (float) (pos0 + t + 1) / n_floor));
+}
+
+__global__ void conv4_fwd_kernel(const float* x, const float* w, const float* dyn, int heads, int T, int C, float* y) {
+    const size_t i = (size_t) blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= (size_t) T * C) return;
+    const int t = (int) (i / C), c = (int) (i % C);
+    float a = 0.0f;
+#pragma unroll
+    for (int j = 0; j < 4; ++j) {
+        const int ts = t - 3 + j;
+        if (ts >= 0) a = fmaf(w[c * 4 + j], x[(size_t) ts * C + c], a);
+    }
+    if (dyn) {
+        const int h = c / (C / heads);
+        const float* dr = dyn + (size_t) t * heads * 4 + h * 4;
+#pragma unroll
+        for (int lag = 0; lag < 4; ++lag)
+            if (t - lag >= 0) a = fmaf(dr[lag], x[(size_t) (t - lag) * C + c], a);
+    }
+    y[i] = a;
+}
+__global__ void conv4_bwd_dx_kernel(const float* w, const float* dyn, int heads, int T, int C, const float* dy,
+                                    float* dx, bool acc) {
+    const size_t i = (size_t) blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= (size_t) T * C) return;
+    const int t = (int) (i / C), c = (int) (i % C);
+    float a = 0.0f;
+#pragma unroll
+    for (int j = 0; j < 4; ++j) {   // y[t'] used x[t] with t' - 3 + j = t
+        const int tp = t + 3 - j;
+        if (tp < T) a = fmaf(w[c * 4 + j], dy[(size_t) tp * C + c], a);
+    }
+    if (dyn) {
+        const int h = c / (C / heads);
+#pragma unroll
+        for (int lag = 0; lag < 4; ++lag) {
+            const int tp = t + lag;
+            if (tp < T) a = fmaf(dyn[(size_t) tp * heads * 4 + h * 4 + lag], dy[(size_t) tp * C + c], a);
+        }
+    }
+    dx[i] = acc ? dx[i] + a : a;
+}
+// ddyn[t][h * 4 + lag] = sum_{c of head h} dy[t][c] x[t - lag][c]: a block a token, a warp an output
+__global__ void conv4_bwd_dyn_kernel(const float* x, const float* dy, int heads, int T, int C, float* ddyn) {
+    const int t = blockIdx.x, lane = threadIdx.x & 31, w = threadIdx.x >> 5, nw = blockDim.x >> 5;
+    const int ch = C / heads;
+    for (int o = w; o < heads * 4; o += nw) {
+        const int h = o / 4, lag = o % 4;
+        float a = 0.0f;
+        if (t - lag >= 0)
+            for (int c = lane; c < ch; c += 32)
+                a += dy[(size_t) t * C + h * ch + c] * x[(size_t) (t - lag) * C + h * ch + c];
+        a = warp_sum(a);
+        if (lane == 0) ddyn[(size_t) t * heads * 4 + o] = a;
+    }
+}
+
+// ---- the attention residual, a block a token
+constexpr int kNqMax = 4;
+__global__ void attn_res_fwd_kernel(StatePtrs st, int n, const float* q, int nq, int T, int C, float eps, float* out) {
+    const int t = blockIdx.x;
+    __shared__ float sh[32 * 64];
+    __shared__ float red[64];
+    __shared__ float p[kNqMax][kResMax];
+    __shared__ float rs[kResMax];
+    float v[kResMax + kNqMax * kResMax];
+    const int nv = n + nq * n;
+    for (int i = 0; i < nv; ++i) v[i] = 0.0f;
+    for (int c = threadIdx.x; c < C; c += blockDim.x) {
+        for (int i = 0; i < n; ++i) {
+            const float s = st.p[i][(size_t) t * C + c];
+            v[i] += s * s;
+            for (int j = 0; j < nq; ++j) v[n + j * n + i] += q[(size_t) j * C + c] * s;
+        }
+    }
+    block_sums<64>(v, nv, sh, red);
+    if (threadIdx.x == 0) {
+        for (int i = 0; i < n; ++i) rs[i] = rsqrtf(red[i] / C + eps);
+        const float isc = rsqrtf((float) C);
+        for (int j = 0; j < nq; ++j) {
+            float mx = -INFINITY;
+            for (int i = 0; i < n; ++i) mx = fmaxf(mx, red[n + j * n + i] * rs[i] * isc);
+            float sum = 0.0f;
+            for (int i = 0; i < n; ++i) sum += (p[j][i] = expf(red[n + j * n + i] * rs[i] * isc - mx));
+            for (int i = 0; i < n; ++i) p[j][i] /= sum;
+        }
+    }
+    __syncthreads();
+    for (int c = threadIdx.x; c < C; c += blockDim.x) {
+        float s[kResMax];
+        for (int i = 0; i < n; ++i) s[i] = st.p[i][(size_t) t * C + c] * rs[i];
+        for (int j = 0; j < nq; ++j) {
+            float a = 0.0f;
+            for (int i = 0; i < n; ++i) a += p[j][i] * s[i];
+            out[((size_t) j * T + t) * C + c] = a;
+        }
+    }
+}
+__global__ void attn_res_bwd_kernel(StatePtrs st, int n, const float* q, int nq, int T, int C, float eps,
+                                    const float* dout, GradPtrs gr) {
+    const int t = blockIdx.x;
+    __shared__ float sh[32 * 128];
+    __shared__ float red[128];
+    __shared__ float p[kNqMax][kResMax], da[kNqMax][kResMax];
+    __shared__ float rs[kResMax], cdot[kResMax];
+    // sums: |s_i|^2, q_j . st_i, dout_j . st_i
+    float v[kResMax + 2 * kNqMax * kResMax];
+    const int nv = n + 2 * nq * n;
+    for (int i = 0; i < nv; ++i) v[i] = 0.0f;
+    for (int c = threadIdx.x; c < C; c += blockDim.x) {
+        for (int i = 0; i < n; ++i) {
+            const float s = st.p[i][(size_t) t * C + c];
+            v[i] += s * s;
+            for (int j = 0; j < nq; ++j) {
+                v[n + j * n + i] += q[(size_t) j * C + c] * s;
+                v[n + nq * n + j * n + i] += dout[((size_t) j * T + t) * C + c] * s;
+            }
+        }
+    }
+    block_sums<128>(v, nv, sh, red);
+    if (threadIdx.x == 0) {
+        const float isc = rsqrtf((float) C);
+        for (int i = 0; i < n; ++i) rs[i] = rsqrtf(red[i] / C + eps), cdot[i] = 0.0f;
+        for (int j = 0; j < nq; ++j) {
+            float mx = -INFINITY;
+            for (int i = 0; i < n; ++i) mx = fmaxf(mx, red[n + j * n + i] * rs[i] * isc);
+            float sum = 0.0f;
+            for (int i = 0; i < n; ++i) sum += (p[j][i] = expf(red[n + j * n + i] * rs[i] * isc - mx));
+            float pd = 0.0f;
+            for (int i = 0; i < n; ++i) p[j][i] /= sum, pd += p[j][i] * red[n + nq * n + j * n + i] * rs[i];
+            // dp_ji = dout_j . s_i (s normed); da_ji = p (dp - sum_k p dp); ds_i = sum_j p dout_j + da q_j / sqrt C
+            for (int i = 0; i < n; ++i) {
+                da[j][i] = p[j][i] * (red[n + nq * n + j * n + i] * rs[i] - pd);
+                // (ds_i . st_i, for the norm's backward)
+                cdot[i] += p[j][i] * red[n + nq * n + j * n + i] + da[j][i] * red[n + j * n + i] * isc;
+            }
+        }
+    }
+    __syncthreads();
+    const float isc = rsqrtf((float) C);
+    for (int c = threadIdx.x; c < C; c += blockDim.x) {
+        float dq[kNqMax], qc[kNqMax];
+        for (int j = 0; j < nq; ++j) dq[j] = dout[((size_t) j * T + t) * C + c], qc[j] = q[(size_t) j * C + c] * isc;
+        for (int i = 0; i < n; ++i) {
+            if (!gr.p[i]) continue;
+            float ds = 0.0f;
+            for (int j = 0; j < nq; ++j) ds += p[j][i] * dq[j] + da[j][i] * qc[j];
+            const float x = st.p[i][(size_t) t * C + c];
+            gr.p[i][(size_t) t * C + c] += rs[i] * ds - x * rs[i] * rs[i] * rs[i] * cdot[i] / C;
+        }
+    }
+}
+
+__global__ void sig_gate_fwd_kernel(const float* o, const float* g, size_t n, float* y) {
+    const size_t i = (size_t) blockIdx.x * blockDim.x + threadIdx.x;
+    if (i < n) y[i] = o[i] / (1.0f + expf(-g[i]));
+}
+__global__ void sig_gate_bwd_kernel(const float* o, const float* g, const float* dy, size_t n, float* d_o, float* dg) {
+    const size_t i = (size_t) blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= n) return;
+    const float s = 1.0f / (1.0f + expf(-g[i]));
+    d_o[i] = dy[i] * s;
+    dg[i] = dy[i] * o[i] * s * (1.0f - s);
+}
+__global__ void add_kernel(const float* a, const float* b, size_t n, float* y) {
+    const size_t i = (size_t) blockIdx.x * blockDim.x + threadIdx.x;
+    if (i < n) y[i] = a[i] + b[i];
+}
+__global__ void acc_kernel(const float* x, size_t n, float* y) {
+    const size_t i = (size_t) blockIdx.x * blockDim.x + threadIdx.x;
+    if (i < n) y[i] += x[i];
+}
+__global__ void scale_kernel(float* y, size_t n, float a) {
+    const size_t i = (size_t) blockIdx.x * blockDim.x + threadIdx.x;
+    if (i < n) y[i] *= a;
+}
+__global__ void copy_rows_kernel(const float* x, int ldx, int rows, int n, float* y, int ldy, bool acc) {
+    const size_t i = (size_t) blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= (size_t) rows * n) return;
+    const size_t r = i / n, c = i % n;
+    if (acc) y[r * ldy + c] += x[r * ldx + c];
+    else y[r * ldy + c] = x[r * ldx + c];
+}
+
+// ---- the loop gate's elementwise parts
+__global__ void row_rs_kernel(const float* x, int C, float eps, float* rs) {
+    const float* xr = x + (size_t) blockIdx.x * C;
+    float ss = 0.0f;
+    for (int i = threadIdx.x; i < C; i += blockDim.x) ss += xr[i] * xr[i];
+    ss = block_sum(ss);
+    if (threadIdx.x == 0) rs[blockIdx.x] = rsqrtf(ss / C + eps);
+}
+__global__ void gate_mix_kernel(const float* a1, const float* a2, const float* rsx, const float* rsm, int T, int R,
+                                float* g) {
+    const size_t i = (size_t) blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= (size_t) T * R) return;
+    const size_t t = i / R;
+    g[i] = a1[i] * rsx[t] + a2[i] * rsm[t];
+}
+__global__ void gate_blend_kernel(const float* x, const float* m, const float* f, const float* gn, size_t n, float* y) {
+    const size_t i = (size_t) blockIdx.x * blockDim.x + threadIdx.x;
+    if (i < n) y[i] = (1.0f - tanhf(f[i])) * x[i] + tanhf(gn[i]) * m[i];
+}
+// dy -> dx += (1 - tanh f) dy, dm += tanh(gn) dy; f <- df, gn <- dgn
+__global__ void gate_blend_bwd_kernel(const float* x, const float* m, float* f, float* gn, const float* dy, size_t n,
+                                      float* dx, float* dm) {
+    const size_t i = (size_t) blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= n) return;
+    const float tf = tanhf(f[i]), tg = tanhf(gn[i]), d = dy[i];
+    if (dx) dx[i] += (1.0f - tf) * d;
+    if (dm) dm[i] += tg * d;
+    f[i] = -d * x[i] * (1.0f - tf * tf);
+    gn[i] = d * m[i] * (1.0f - tg * tg);
+}
+
+// ---- the attention's rows: a block a row of the chunk [GQA * Tq][nk], row i: head g GQA + i / Tq, token t0 + i % Tq
+struct ChunkRows {
+    int t0, Tq, g, GQA, k0, nk, H, d_rel, extent, window;
+    float qk_scale;
+};
+__global__ void attn_probs_kernel(ChunkRows cr, float* L, const float* r, const float* sink, const float* proj,
+                                  float* psink) {
+    const int i = blockIdx.x, j = i / cr.Tq, t = cr.t0 + i % cr.Tq, h = cr.g * cr.GQA + j;
+    __shared__ float rr[32];
+    if (threadIdx.x < cr.d_rel) rr[threadIdx.x] = r[((size_t) t * cr.H + h) * cr.d_rel + threadIdx.x];
+    __syncthreads();
+    float* row = L + (size_t) i * cr.nk;
+    float mx = -INFINITY;
+    for (int c = threadIdx.x; c < cr.nk; c += blockDim.x) {
+        const int dist = t - (cr.k0 + c);
+        float l = -INFINITY;
+        if (dist >= 0 && dist < cr.window) {
+            l = row[c] * cr.qk_scale;
+            if (dist < cr.extent) {
+                const float* pr = proj + (size_t) dist * cr.d_rel;
+                float b = 0.0f;
+                for (int d = 0; d < cr.d_rel; ++d) b = fmaf(rr[d], pr[d], b);
+                l += b;
+            }
+        }
+        row[c] = l;
+        mx = fmaxf(mx, l);
+    }
+    const float sk = sink[(size_t) t * cr.H + h];
+    mx = fmaxf(block_max(mx), sk);
+    float sum = 0.0f;
+    for (int c = threadIdx.x; c < cr.nk; c += blockDim.x) {
+        const float e = row[c] == -INFINITY ? 0.0f : expf(row[c] - mx);
+        row[c] = e;
+        sum += e;
+    }
+    const float es = expf(sk - mx);
+    sum = block_sum(sum) + es;
+    const float inv = 1.0f / sum;
+    for (int c = threadIdx.x; c < cr.nk; c += blockDim.x) row[c] *= inv;
+    if (threadIdx.x == 0 && psink) psink[i] = es * inv;
+}
+// dP -> dL qk_scale in place; dsink, dr written
+__global__ void attn_dlogits_kernel(ChunkRows cr, const float* P, float* dP, const float* psink, const float* proj,
+                                    float* dr, float* dsink) {
+    const int i = blockIdx.x, j = i / cr.Tq, t = cr.t0 + i % cr.Tq, h = cr.g * cr.GQA + j;
+    const float* pr = P + (size_t) i * cr.nk;
+    float* dp = dP + (size_t) i * cr.nk;
+    float delta = 0.0f;
+    for (int c = threadIdx.x; c < cr.nk; c += blockDim.x) delta += pr[c] * dp[c];
+    delta = block_sum(delta);
+    float a[32];
+    for (int d = 0; d < cr.d_rel; ++d) a[d] = 0.0f;
+    for (int c = threadIdx.x; c < cr.nk; c += blockDim.x) {
+        const float dl = pr[c] * (dp[c] - delta);
+        dp[c] = dl * cr.qk_scale;
+        const int dist = t - (cr.k0 + c);
+        if (dl != 0.0f && dist >= 0 && dist < cr.extent && dist < cr.window) {
+            const float* pj = proj + (size_t) dist * cr.d_rel;
+            for (int d = 0; d < cr.d_rel; ++d) a[d] = fmaf(dl, pj[d], a[d]);
+        }
+    }
+    __shared__ float sh[32 * 32];
+    __shared__ float red[32];
+    block_sums<32>(a, cr.d_rel, sh, red);
+    if (threadIdx.x < cr.d_rel) dr[((size_t) t * cr.H + h) * cr.d_rel + threadIdx.x] = red[threadIdx.x];
+    if (threadIdx.x == 0) dsink[(size_t) t * cr.H + h] = -psink[i] * delta;
+}
+
+// ---- the router (k::route's arithmetic) and its backward
+constexpr int kKMax = 16;
+__global__ void route_fwd_kernel(const float* logits, const float* bias, int E, int K, float scale, int* top,
+                                 float* w) {
+    extern __shared__ float v[];
+    __shared__ float bv[32];
+    __shared__ int bi[32];
+    __shared__ int ch[kKMax];
+    const int t = blockIdx.x, tid = threadIdx.x, lane = tid & 31, warp = tid >> 5, nw = blockDim.x >> 5;
+    const float* l = logits + (size_t) t * E;
+    for (int e = tid; e < E; e += blockDim.x) v[e] = 1.0f / (1.0f + expf(-l[e])) + bias[e];
+    __syncthreads();
+    for (int k = 0; k < K; ++k) {
+        float best = -INFINITY;
+        int idx = 0x7fffffff;
+        for (int e = tid; e < E; e += blockDim.x)
+            if (v[e] > best || (v[e] == best && e < idx)) best = v[e], idx = e;
+#pragma unroll
+        for (int o = 16; o > 0; o >>= 1) {
+            const float ob = __shfl_xor_sync(0xffffffffu, best, o);
+            const int oi = __shfl_xor_sync(0xffffffffu, idx, o);
+            if (ob > best || (ob == best && oi < idx)) best = ob, idx = oi;
+        }
+        if (lane == 0) bv[warp] = best, bi[warp] = idx;
+        __syncthreads();
+        if (tid == 0) {
+            float b = bv[0];
+            int i = bi[0];
+            for (int j = 1; j < nw; ++j)
+                if (bv[j] > b || (bv[j] == b && bi[j] < i)) b = bv[j], i = bi[j];
+            ch[k] = i;
+            v[i] = -INFINITY;
+        }
+        __syncthreads();
+    }
+    if (tid == 0) {
+        int c[kKMax];
+        for (int k = 0; k < K; ++k) c[k] = ch[k];
+        for (int a = 1; a < K; ++a) {
+            const int x = c[a];
+            int b = a - 1;
+            for (; b >= 0 && c[b] > x; --b) c[b + 1] = c[b];
+            c[b + 1] = x;
+        }
+        float sc[kKMax], sum = 0.0f;
+        for (int k = 0; k < K; ++k) sum += (sc[k] = 1.0f / (1.0f + expf(-l[c[k]])));
+        for (int k = 0; k < K; ++k) top[(size_t) t * K + k] = c[k], w[(size_t) t * K + k] = sc[k] / (sum + 1e-20f) * scale;
+    }
+}
+__global__ void route_bwd_kernel(const float* logits, const int* top, int E, int K, float scale, const float* dw,
+                                 float* dl) {
+    const int t = blockIdx.x;
+    float* dr = dl + (size_t) t * E;
+    for (int e = threadIdx.x; e < E; e += blockDim.x) dr[e] = 0.0f;
+    __syncthreads();
+    if (threadIdx.x == 0) {
+        float s[kKMax], sum = 0.0f, sd = 0.0f;
+        for (int k = 0; k < K; ++k) sum += (s[k] = 1.0f / (1.0f + expf(-logits[(size_t) t * E + top[t * K + k]])));
+        const float S = sum + 1e-20f;
+        for (int k = 0; k < K; ++k) sd += dw[t * K + k] * s[k];
+        for (int k = 0; k < K; ++k) {
+            const float ds = scale * (dw[t * K + k] / S - sd / (S * S));
+            dr[top[t * K + k]] = ds * s[k] * (1.0f - s[k]);
+        }
+    }
+}
+
+__global__ void swiglu_fwd_kernel(const float* gu, int n, int F, const float* sg, const float* su, float gcap,
+                                  float ucap, float* h) {
+    const size_t i = (size_t) blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= (size_t) n * F) return;
+    const size_t r = i / F, f = i % F;
+    const float g = gu[r * 2 * F + f] * (sg ? sg[r] : 1.0f), u = gu[r * 2 * F + F + f] * (su ? su[r] : 1.0f);
+    h[i] = gcap * tanhf(g / gcap) / (1.0f + expf(-g)) * ucap * tanhf(u / ucap);
+}
+__global__ void swiglu_bwd_kernel(const float* gu, int n, int F, const float* sg, const float* su, float gcap,
+                                  float ucap, const float* dh, float* dgu) {
+    const size_t i = (size_t) blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= (size_t) n * F) return;
+    const size_t r = i / F, f = i % F;
+    const float a = sg ? sg[r] : 1.0f, b = su ? su[r] : 1.0f;
+    const float g = gu[r * 2 * F + f] * a, u = gu[r * 2 * F + F + f] * b;
+    const float tg = tanhf(g / gcap), S = 1.0f / (1.0f + expf(-g)), tu = tanhf(u / ucap);
+    const float A = gcap * tg, B = ucap * tu, d = dh[i];
+    const float dg = d * B * ((1.0f - tg * tg) * S + A * S * (1.0f - S));
+    const float du = d * A * S * (1.0f - tu * tu);
+    dgu[r * 2 * F + f] = dg * a;
+    dgu[r * 2 * F + F + f] = du * b;
+}
+__global__ void slots_to_tokens_kernel(const float* y, const int* inv, int T, int K, int s0, int n, int C, float* out) {
+    const size_t i = (size_t) blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= (size_t) T * C) return;
+    const int t = (int) (i / C), c = (int) (i % C);
+    float a = 0.0f;
+    bool any = false;
+    for (int k = 0; k < K; ++k) {
+        const int s = inv[t * K + k];
+        if (s >= s0 && s < s0 + n) a += y[(size_t) (s - s0) * C + c], any = true;
+    }
+    if (any) out[i] += a;
+}
+__global__ void row_dot_kernel(const float* a, const float* b, int C, float* d) {
+    const size_t o = (size_t) blockIdx.x * C;
+    float x = 0.0f;
+    for (int c = threadIdx.x; c < C; c += blockDim.x) x += a[o + c] * b[o + c];
+    x = block_sum(x);
+    if (threadIdx.x == 0) d[blockIdx.x] = x;
+}
+__global__ void row_scale_kernel(float* y, const float* a, int rows, int C) {
+    const size_t i = (size_t) blockIdx.x * blockDim.x + threadIdx.x;
+    if (i < (size_t) rows * C) y[i] *= a[i / C];
+}
+
+// ---- the head's cross entropy
+__global__ void ce_stats_kernel(const float* z, int nv, int v0, int n_vocab, float cap, const int* target, float* m,
+                                float* sum, float* tgt) {
+    const int r = blockIdx.x;
+    const float* zr = z + (size_t) r * nv;
+    const int nvv = min(nv, n_vocab - v0);
+    float mx = -INFINITY;
+    for (int v = threadIdx.x; v < nvv; v += blockDim.x) mx = fmaxf(mx, cap * tanhf(zr[v] / cap));
+    mx = block_max(mx);
+    const float m_old = m[r], m_new = fmaxf(m_old, mx);
+    float s = 0.0f;
+    for (int v = threadIdx.x; v < nvv; v += blockDim.x) s += expf(cap * tanhf(zr[v] / cap) - m_new);
+    s = block_sum(s);
+    if (threadIdx.x == 0) {
+        sum[r] = (m_old == -INFINITY ? 0.0f : sum[r] * expf(m_old - m_new)) + s;
+        m[r] = m_new;
+        const int y = target[r];
+        if (y >= v0 && y < v0 + nvv) tgt[r] = cap * tanhf(zr[y - v0] / cap);
+    }
+}
+__global__ void ce_grad_kernel(float* z, int nv, int v0, int n_vocab, float cap, const int* target, const float* m,
+                               const float* sum, const float* wt) {
+    const int r = blockIdx.x;
+    float* zr = z + (size_t) r * nv;
+    const float lse = m[r] + logf(sum[r]), w = wt[r];
+    const int y = target[r];
+    for (int v = threadIdx.x; v < nv; v += blockDim.x) {
+        if (v0 + v >= n_vocab) {
+            zr[v] = 0.0f;
+            continue;
+        }
+        const float th = tanhf(zr[v] / cap);
+        const float p = expf(cap * th - lse);
+        zr[v] = (p - (v0 + v == y ? 1.0f : 0.0f)) * w * (1.0f - th * th);
+    }
+}
+__global__ void ce_loss_kernel(const float* m, const float* sum, const float* tgt, const float* wt, int R, float* loss) {
+    float a = 0.0f;
+    for (int r = threadIdx.x; r < R; r += blockDim.x) a += wt[r] * (m[r] + logf(sum[r]) - tgt[r]);
+    a = block_sum(a);
+    if (threadIdx.x == 0) *loss = a;
+}
+
+// ---- the optimizer
+__global__ void sum_sq_kernel(const float* g, size_t n, double* acc) {
+    double a = 0.0;
+    for (size_t i = (size_t) blockIdx.x * blockDim.x + threadIdx.x; i < n; i += (size_t) gridDim.x * blockDim.x)
+        a += (double) g[i] * g[i];
+    const float af = block_sum((float) a);   // (per block in F32, the blocks summed in F64)
+    if (threadIdx.x == 0) atomicAdd(acc, (double) af);
+}
+__global__ void sq_final_kernel(const double* acc, float* sq) { *sq = (float) *acc; }
+__global__ void adamw_kernel(float* p, const float* g, float* m, float* v, size_t n, float lr, float b1, float b2,
+                             float eps, float wd, float c1, float c2, const float* sq, float max_norm,
+                             const uint8_t* mask) {
+    const size_t i = (size_t) blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= n || (mask && !mask[i])) return;
+    float cf = 1.0f;
+    if (max_norm > 0.0f && sq) {
+        const float nrm = sqrtf(*sq);
+        if (nrm > max_norm) cf = max_norm / (nrm + 1e-6f);
+    }
+    const float gi = g[i] * cf;
+    const float mi = b1 * m[i] + (1.0f - b1) * gi, vi = b2 * v[i] + (1.0f - b2) * gi * gi;
+    m[i] = mi, v[i] = vi;
+    p[i] -= lr * ((mi / c1) / (sqrtf(vi / c2) + eps) + wd * p[i]);
+}
+
+cublasHandle_t blas() {
+    static cublasHandle_t h = nullptr;
+    if (!h) {
+        TCB(cublasCreate(&h));
+        TCB(cublasSetMathMode(h, getenv("IK2_TRAIN_TF32") && atoi(getenv("IK2_TRAIN_TF32"))
+                                     ? CUBLAS_TF32_TENSOR_OP_MATH : CUBLAS_PEDANTIC_MATH));
+    }
+    return h;
+}
+
+}   // namespace
+
+// ---- the API
+size_t row_bytes(int type, int K) {
+    switch (type) {
+        case kTF32: return (size_t) K * 4;
+        case kTF16: case kTBF16: return (size_t) K * 2;
+        case kTQ8_0: return (size_t) K / 32 * 34;
+        case kTNVFP4: return (size_t) K / 64 * 36;
+        case kTQ8P: return (size_t) K;
+        default: std::fprintf(stderr, "ik2_train: row_bytes type %d\n", type), std::abort();
+    }
+    return 0;
+}
+QMat rows(const QMat& m, int r0, int n) {
+    QMat o = m;
+    o.p = (const uint8_t*) m.p + (size_t) r0 * row_bytes(m.type, m.K);
+    if (m.type == kTQ8P) o.d = m.d + (size_t) r0 * (m.K / 32);
+    o.N = n;
+    return o;
+}
+float qvalue_host(const QMat& m, int n, int k) {
+    const uint8_t* rp = (const uint8_t*) m.p + (size_t) n * row_bytes(m.type, m.K);
+    switch (m.type) {
+        case kTF32: return wval<kTF32>(rp, m.d, n, m.K, k);
+        case kTF16: return wval<kTF16>(rp, m.d, n, m.K, k);
+        case kTBF16: return wval<kTBF16>(rp, m.d, n, m.K, k);
+        case kTQ8_0: return wval<kTQ8_0>(rp, m.d, n, m.K, k);
+        case kTNVFP4: return wval<kTNVFP4>(rp, m.d, n, m.K, k);
+        default: return wval<kTQ8P>(rp, m.d, n, m.K, k);
+    }
+}
+void qgemm(const QMat& W, bool trans, const float* A, int lda, const int* arow, int M, float* Cm, int ldc,
+           const float* alpha, float beta, cudaStream_t s) {
+    if (M <= 0) return;
+    if (trans) qgemm_launch<true>(W, nullptr, nullptr, nullptr, nullptr, 0, M, A, lda, arow, Cm, ldc, alpha, beta, s);
+    else qgemm_launch<false>(W, nullptr, nullptr, nullptr, nullptr, 0, M, A, lda, arow, Cm, ldc, alpha, beta, s);
+}
+void qgemm_grouped(const QMat& W, bool trans, const uint8_t* const* base, const int* tile_g, const int* tile_r0,
+                   const int* tile_r1, int n_tiles, const float* A, int lda, const int* arow, float* Cm, int ldc,
+                   const float* alpha, float beta, cudaStream_t s) {
+    if (n_tiles <= 0) return;
+    if (W.type == kTQ8P) std::fprintf(stderr, "ik2_train: grouped kTQ8P\n"), std::abort();
+    if (trans) qgemm_launch<true>(W, base, tile_g, tile_r0, tile_r1, n_tiles, 0, A, lda, arow, Cm, ldc, alpha, beta, s);
+    else qgemm_launch<false>(W, base, tile_g, tile_r0, tile_r1, n_tiles, 0, A, lda, arow, Cm, ldc, alpha, beta, s);
+}
+
+void rms_fwd(const float* x, const float* w, int rows, int D, float eps, float* y, cudaStream_t s) {
+    if (rows > 0) rms_fwd_kernel<<<rows, 256, 0, s>>>(x, w, D, eps, y);
+}
+void rms_bwd(const float* x, const float* w, const float* dy, int rows, int D, float eps, float* dx, bool acc,
+             cudaStream_t s) {
+    if (rows > 0) rms_bwd_kernel<<<rows, 256, 0, s>>>(x, w, dy, D, eps, dx, acc);
+}
+void l2clip_fwd(const float* x, const float* scale, int rows, int G, int D, float th, const float* tau, float* y,
+                cudaStream_t s) {
+    const size_t thr = (size_t) rows * G * 32;
+    if (thr) l2clip_fwd_kernel<<<nblk(thr), 256, 0, s>>>(x, scale, rows, G, D, th, tau, y);
+}
+void l2clip_bwd(const float* x, const float* scale, const float* dy, int rows, int G, int D, float th,
+                const float* tau, float* dx, bool acc, cudaStream_t s) {
+    const size_t thr = (size_t) rows * G * 32;
+    if (thr) l2clip_bwd_kernel<<<nblk(thr), 256, 0, s>>>(x, scale, dy, rows, G, D, th, tau, dx, acc);
+}
+void log_tau(int T, int pos0, float alpha, float n_floor, float* tau, cudaStream_t s) {
+    if (T > 0) log_tau_kernel<<<nblk(T), 256, 0, s>>>(T, pos0, alpha, n_floor, tau);
+}
+void conv4_fwd(const float* x, const float* w, const float* dyn, int heads, int T, int C, float* y, cudaStream_t s) {
+    const size_t n = (size_t) T * C;
+    if (n) conv4_fwd_kernel<<<nblk(n), 256, 0, s>>>(x, w, dyn, heads, T, C, y);
+}
+void conv4_bwd(const float* x, const float* w, const float* dyn, int heads, int T, int C, const float* dy, float* dx,
+               bool acc, float* ddyn, cudaStream_t s) {
+    const size_t n = (size_t) T * C;
+    if (!n) return;
+    if (dx) conv4_bwd_dx_kernel<<<nblk(n), 256, 0, s>>>(w, dyn, heads, T, C, dy, dx, acc);
+    if (dyn && ddyn) conv4_bwd_dyn_kernel<<<T, 256, 0, s>>>(x, dy, heads, T, C, ddyn);
+}
+void attn_res_fwd(const StatePtrs& st, int n, const float* q, int nq, int T, int C, float eps, float* out,
+                  cudaStream_t s) {
+    if (n > kResMax || nq > kNqMax || n + nq * n > 64) std::fprintf(stderr, "ik2_train: attn_res n %d nq %d\n", n, nq), std::abort();
+    if (T > 0) attn_res_fwd_kernel<<<T, 256, 0, s>>>(st, n, q, nq, T, C, eps, out);
+}
+void attn_res_bwd(const StatePtrs& st, int n, const float* q, int nq, int T, int C, float eps, const float* dout,
+                  const GradPtrs& grads, cudaStream_t s) {
+    if (n > kResMax || nq > kNqMax || n + 2 * nq * n > 128) std::fprintf(stderr, "ik2_train: attn_res n %d nq %d\n", n, nq), std::abort();
+    if (T > 0) attn_res_bwd_kernel<<<T, 256, 0, s>>>(st, n, q, nq, T, C, eps, dout, grads);
+}
+void sig_gate_fwd(const float* o, const float* g, size_t n, float* y, cudaStream_t s) {
+    if (n) sig_gate_fwd_kernel<<<nblk(n), 256, 0, s>>>(o, g, n, y);
+}
+void sig_gate_bwd(const float* o, const float* g, const float* dy, size_t n, float* d_o, float* dg, cudaStream_t s) {
+    if (n) sig_gate_bwd_kernel<<<nblk(n), 256, 0, s>>>(o, g, dy, n, d_o, dg);
+}
+void add(const float* a, const float* b, size_t n, float* y, cudaStream_t s) {
+    if (n) add_kernel<<<nblk(n), 256, 0, s>>>(a, b, n, y);
+}
+void acc(const float* x, size_t n, float* y, cudaStream_t s) {
+    if (n) acc_kernel<<<nblk(n), 256, 0, s>>>(x, n, y);
+}
+void scale(float* y, size_t n, float a, cudaStream_t s) {
+    if (n) scale_kernel<<<nblk(n), 256, 0, s>>>(y, n, a);
+}
+void zero(float* y, size_t n, cudaStream_t s) {
+    if (n) TCU(cudaMemsetAsync(y, 0, n * 4, s));
+}
+void copy_rows(const float* x, int ldx, int rows, int n, float* y, int ldy, cudaStream_t s) {
+    const size_t k = (size_t) rows * n;
+    if (k) copy_rows_kernel<<<nblk(k), 256, 0, s>>>(x, ldx, rows, n, y, ldy, false);
+}
+void acc_rows(const float* x, int ldx, int rows, int n, float* y, int ldy, cudaStream_t s) {
+    const size_t k = (size_t) rows * n;
+    if (k) copy_rows_kernel<<<nblk(k), 256, 0, s>>>(x, ldx, rows, n, y, ldy, true);
+}
+
+void sgemm(bool ta, bool tb, int M, int N, int K, float alpha, const float* A, int lda, const float* B, int ldb,
+           float beta, float* Cm, int ldc, cudaStream_t s) {
+    if (M <= 0 || N <= 0) return;
+    if (K <= 0) {   // (cuBLAS with k 0: C = beta C)
+        if (beta == 0.0f) for (int r = 0; r < M; ++r) TCU(cudaMemsetAsync(Cm + (size_t) r * ldc, 0, (size_t) N * 4, s));
+        else if (beta != 1.0f) std::abort();
+        return;
+    }
+    cublasHandle_t h = blas();
+    TCB(cublasSetStream(h, s));
+    // row-major C = op(A) op(B) is column-major C^T = op(B)^T op(A)^T
+    TCB(cublasSgemm(h, tb ? CUBLAS_OP_T : CUBLAS_OP_N, ta ? CUBLAS_OP_T : CUBLAS_OP_N, N, M, K, &alpha, B, ldb, A, lda,
+                    &beta, Cm, ldc));
+}
+
+size_t loop_gate_scratch(int T, int C, int R) { return (size_t) T * (4 * R + 4 * C + 2); }
+namespace {
+struct GateSc {
+    float *a1, *a2, *g, *f, *gn, *d1, *d2, *rsx, *rsm;
+};
+GateSc gate_sc(float* sc, int T, int C, int R) {
+    GateSc o;
+    o.a1 = sc, o.a2 = o.a1 + (size_t) T * R, o.g = o.a2 + (size_t) T * R;
+    o.f = o.g + (size_t) T * R + (size_t) T * R;   // (one T R spare: dg)
+    o.gn = o.f + (size_t) T * C, o.d1 = o.gn + (size_t) T * C, o.d2 = o.d1 + (size_t) T * C;
+    o.rsx = o.d2 + (size_t) T * C, o.rsm = o.rsx + T;
+    return o;
+}
+void gate_inner(const float* x, const float* m, const float* D, const float* F, const float* G, int T, int C, int R,
+                float eps, const GateSc& g, cudaStream_t s) {
+    row_rs_kernel<<<T, 256, 0, s>>>(x, C, eps, g.rsx);
+    row_rs_kernel<<<T, 256, 0, s>>>(m, C, eps, g.rsm);
+    sgemm(false, true, T, R, C, 1.0f, x, C, D, 2 * C, 0.0f, g.a1, R, s);
+    sgemm(false, true, T, R, C, 1.0f, m, C, D + C, 2 * C, 0.0f, g.a2, R, s);
+    gate_mix_kernel<<<nblk((size_t) T * R), 256, 0, s>>>(g.a1, g.a2, g.rsx, g.rsm, T, R, g.g);
+    sgemm(false, false, T, C, R, 1.0f, g.g, R, F, C, 0.0f, g.f, C, s);
+    sgemm(false, false, T, C, R, 1.0f, g.g, R, G, C, 0.0f, g.gn, C, s);
+}
+}   // namespace
+void loop_gate_fwd(const float* x, const float* m, const float* D, const float* F, const float* G, int T, int C, int R,
+                   float eps, float* y, float* sc, cudaStream_t s) {
+    if (T <= 0) return;
+    const GateSc g = gate_sc(sc, T, C, R);
+    gate_inner(x, m, D, F, G, T, C, R, eps, g, s);
+    gate_blend_kernel<<<nblk((size_t) T * C), 256, 0, s>>>(x, m, g.f, g.gn, (size_t) T * C, y);
+}
+void loop_gate_bwd(const float* x, const float* m, const float* D, const float* F, const float* G, int T, int C, int R,
+                   float eps, const float* dy, float* dx, float* dm, float* sc, cudaStream_t s) {
+    if (T <= 0) return;
+    const GateSc g = gate_sc(sc, T, C, R);
+    gate_inner(x, m, D, F, G, T, C, R, eps, g, s);
+    gate_blend_bwd_kernel<<<nblk((size_t) T * C), 256, 0, s>>>(x, m, g.f, g.gn, dy, (size_t) T * C, dx, dm);
+    float* dg = g.g + (size_t) T * R;
+    sgemm(false, true, T, R, C, 1.0f, g.f, C, F, C, 0.0f, dg, R, s);   // dg = df F^T + dgn G^T
+    sgemm(false, true, T, R, C, 1.0f, g.gn, C, G, C, 1.0f, dg, R, s);
+    sgemm(false, false, T, C, R, 1.0f, dg, R, D, 2 * C, 0.0f, g.d1, C, s);       // d rms(x) = dg D_x
+    sgemm(false, false, T, C, R, 1.0f, dg, R, D + C, 2 * C, 0.0f, g.d2, C, s);   // d rms(m) = dg D_m
+    if (dx) rms_bwd(x, nullptr, g.d1, T, C, eps, dx, true, s);
+    if (dm) rms_bwd(m, nullptr, g.d2, T, C, eps, dm, true, s);
+}
+
+size_t attn_scratch(const AttnShape& a, int q_chunk) {
+    const int GQA = a.H / a.KV, Tq = std::min(q_chunk, a.T);
+    const int nk = a.window >= a.T ? a.T : std::min(a.T, a.window + Tq - 1);
+    return (size_t) GQA * Tq * nk * 2 + (size_t) GQA * Tq;
+}
+namespace {
+ChunkRows chunk_rows(const AttnShape& a, int t0, int Tq, int g) {
+    ChunkRows cr;
+    cr.t0 = t0, cr.Tq = Tq, cr.g = g, cr.GQA = a.H / a.KV;
+    cr.k0 = a.window >= a.T ? 0 : std::max(0, t0 - a.window + 1);
+    cr.nk = t0 + Tq - cr.k0;
+    cr.H = a.H, cr.d_rel = a.d_rel, cr.extent = a.extent, cr.window = a.window, cr.qk_scale = a.qk_scale;
+    return cr;
+}
+}   // namespace
+void attn_fwd(const AttnShape& a, const float* q, const float* k, const float* v, const float* r, const float* sink,
+              const float* proj, float* o, float* scratch, int q_chunk, cudaStream_t s) {
+    const int HD = a.H * a.D, KD = a.KV * a.D, GQA = a.H / a.KV;
+    if (a.d_rel > 32) std::abort();
+    for (int t0 = 0; t0 < a.T; t0 += q_chunk) {
+        const int Tq = std::min(q_chunk, a.T - t0);
+        for (int g = 0; g < a.KV; ++g) {
+            const ChunkRows cr = chunk_rows(a, t0, Tq, g);
+            float* L = scratch;
+            for (int j = 0; j < GQA; ++j) {
+                const int h = g * GQA + j;
+                sgemm(false, true, Tq, cr.nk, a.D, 1.0f, q + (size_t) t0 * HD + h * a.D, HD,
+                      k + (size_t) cr.k0 * KD + g * a.D, KD, 0.0f, L + (size_t) j * Tq * cr.nk, cr.nk, s);
+            }
+            attn_probs_kernel<<<GQA * Tq, 256, 0, s>>>(cr, L, r, sink, proj, nullptr);
+            for (int j = 0; j < GQA; ++j) {
+                const int h = g * GQA + j;
+                sgemm(false, false, Tq, a.D, cr.nk, 1.0f, L + (size_t) j * Tq * cr.nk, cr.nk,
+                      v + (size_t) cr.k0 * KD + g * a.D, KD, 0.0f, o + (size_t) t0 * HD + h * a.D, HD, s);
+            }
+        }
+    }
+}
+void attn_bwd(const AttnShape& a, const float* q, const float* k, const float* v, const float* r, const float* sink,
+              const float* proj, const float* dout, float* dq, float* dk, float* dv, float* dr, float* dsink,
+              float* scratch, int q_chunk, cudaStream_t s) {
+    const int HD = a.H * a.D, KD = a.KV * a.D, GQA = a.H / a.KV;
+    zero(dk, (size_t) a.T * KD, s);
+    zero(dv, (size_t) a.T * KD, s);
+    const size_t half = (attn_scratch(a, q_chunk) - (size_t) GQA * std::min(q_chunk, a.T)) / 2;
+    for (int t0 = 0; t0 < a.T; t0 += q_chunk) {
+        const int Tq = std::min(q_chunk, a.T - t0);
+        for (int g = 0; g < a.KV; ++g) {
+            const ChunkRows cr = chunk_rows(a, t0, Tq, g);
+            float *P = scratch, *dP = scratch + half, *ps = scratch + 2 * half;
+            const float* Kg = k + (size_t) cr.k0 * KD + g * a.D;
+            const float* Vg = v + (size_t) cr.k0 * KD + g * a.D;
+            for (int j = 0; j < GQA; ++j) {
+                const int h = g * GQA + j;
+                sgemm(false, true, Tq, cr.nk, a.D, 1.0f, q + (size_t) t0 * HD + h * a.D, HD, Kg, KD, 0.0f,
+                      P + (size_t) j * Tq * cr.nk, cr.nk, s);
+                sgemm(false, true, Tq, cr.nk, a.D, 1.0f, dout + (size_t) t0 * HD + h * a.D, HD, Vg, KD, 0.0f,
+                      dP + (size_t) j * Tq * cr.nk, cr.nk, s);
+            }
+            attn_probs_kernel<<<GQA * Tq, 256, 0, s>>>(cr, P, r, sink, proj, ps);
+            attn_dlogits_kernel<<<GQA * Tq, 256, 0, s>>>(cr, P, dP, ps, proj, dr, dsink);
+            for (int j = 0; j < GQA; ++j) {
+                const int h = g * GQA + j;
+                const float* Pj = P + (size_t) j * Tq * cr.nk;
+                const float* dLj = dP + (size_t) j * Tq * cr.nk;
+                sgemm(false, false, Tq, a.D, cr.nk, 1.0f, dLj, cr.nk, Kg, KD, 0.0f, dq + (size_t) t0 * HD + h * a.D,
+                      HD, s);
+                sgemm(true, false, cr.nk, a.D, Tq, 1.0f, dLj, cr.nk, q + (size_t) t0 * HD + h * a.D, HD, 1.0f,
+                      dk + (size_t) cr.k0 * KD + g * a.D, KD, s);
+                sgemm(true, false, cr.nk, a.D, Tq, 1.0f, Pj, cr.nk, dout + (size_t) t0 * HD + h * a.D, HD, 1.0f,
+                      dv + (size_t) cr.k0 * KD + g * a.D, KD, s);
+            }
+        }
+    }
+}
+
+void route_fwd(const float* logits, const float* bias, int T, int E, int K, float scale, int* top, float* w,
+               cudaStream_t s) {
+    if (K > kKMax) std::abort();
+    if (T > 0) route_fwd_kernel<<<T, 128, E * 4, s>>>(logits, bias, E, K, scale, top, w);
+}
+void route_bwd(const float* logits, const int* top, int T, int E, int K, float scale, const float* dw, float* dlogits,
+               cudaStream_t s) {
+    if (T > 0) route_bwd_kernel<<<T, 128, 0, s>>>(logits, top, E, K, scale, dw, dlogits);
+}
+void swiglu_fwd(const float* gu, int n, int F, const float* sg, const float* su, float gcap, float ucap, float* h,
+                cudaStream_t s) {
+    const size_t k = (size_t) n * F;
+    if (k) swiglu_fwd_kernel<<<nblk(k), 256, 0, s>>>(gu, n, F, sg, su, gcap, ucap, h);
+}
+void swiglu_bwd(const float* gu, int n, int F, const float* sg, const float* su, float gcap, float ucap,
+                const float* dh, float* dgu, cudaStream_t s) {
+    const size_t k = (size_t) n * F;
+    if (k) swiglu_bwd_kernel<<<nblk(k), 256, 0, s>>>(gu, n, F, sg, su, gcap, ucap, dh, dgu);
+}
+void slots_to_tokens(const float* y, const int* inv, int T, int K, int s0, int n, int C, float* out, cudaStream_t s) {
+    const size_t k = (size_t) T * C;
+    if (k && n > 0) slots_to_tokens_kernel<<<nblk(k), 256, 0, s>>>(y, inv, T, K, s0, n, C, out);
+}
+void row_dot(const float* a, const float* b, int rows, int C, float* d, cudaStream_t s) {
+    if (rows > 0) row_dot_kernel<<<rows, 256, 0, s>>>(a, b, C, d);
+}
+void row_scale(float* y, const float* a, int rows, int C, cudaStream_t s) {
+    const size_t k = (size_t) rows * C;
+    if (k) row_scale_kernel<<<nblk(k), 256, 0, s>>>(y, a, rows, C);
+}
+void ce_chunk_stats(const float* z, int R, int nv, int v0, int n_vocab, float cap, const int* target, float* m,
+                    float* sum, float* tgt_logit, cudaStream_t s) {
+    if (R > 0 && v0 < n_vocab) ce_stats_kernel<<<R, 256, 0, s>>>(z, nv, v0, n_vocab, cap, target, m, sum, tgt_logit);
+}
+void ce_chunk_grad(float* z, int R, int nv, int v0, int n_vocab, float cap, const int* target, const float* m,
+                   const float* sum, const float* wt, cudaStream_t s) {
+    if (R > 0) ce_grad_kernel<<<R, 256, 0, s>>>(z, nv, v0, n_vocab, cap, target, m, sum, wt);
+}
+void ce_loss(const float* m, const float* sum, const float* tgt_logit, const float* wt, int R, float* loss,
+             cudaStream_t s) {
+    ce_loss_kernel<<<1, 256, 0, s>>>(m, sum, tgt_logit, wt, R, loss);
+}
+
+void lora_fwd(const float* x, int ldx, int T, int in, int out, int r, const float* A, const float* B, float s,
+              float* u, float* y, int ldy, cudaStream_t st) {
+    sgemm(false, true, T, r, in, 1.0f, x, ldx, A, in, 0.0f, u, r, st);
+    sgemm(false, true, T, out, r, s, u, r, B, r, 1.0f, y, ldy, st);
+}
+void lora_bwd(const float* x, int ldx, int T, int in, int out, int r, const float* A, const float* B, float s,
+              const float* u, const float* dy, int ldy, float* dA, float* dB, float* dx, int lddx, float* du,
+              cudaStream_t st) {
+    sgemm(true, false, out, r, T, s, dy, ldy, u, r, 1.0f, dB, r, st);
+    sgemm(false, false, T, r, out, s, dy, ldy, B, r, 0.0f, du, r, st);
+    if (dA) sgemm(true, false, r, in, T, 1.0f, du, r, x, ldx, 1.0f, dA, in, st);
+    if (dx) sgemm(false, false, T, in, r, 1.0f, du, r, A, in, 1.0f, dx, lddx, st);
+}
+
+void sum_sq(const float* g, size_t n, float* sq, cudaStream_t s) {
+    static double* acc_d = nullptr;
+    if (!acc_d) TCU(cudaMalloc(&acc_d, sizeof(double)));
+    TCU(cudaMemsetAsync(acc_d, 0, sizeof(double), s));
+    if (n) sum_sq_kernel<<<(unsigned) std::min<size_t>(1024, nblk(n)), 256, 0, s>>>(g, n, acc_d);
+    sq_final_kernel<<<1, 1, 0, s>>>(acc_d, sq);
+}
+void adamw(float* p, const float* g, float* m, float* v, size_t n, float lr, float b1, float b2, float eps, float wd,
+           int t, const float* sq, float max_norm, const uint8_t* mask, cudaStream_t s) {
+    const float c1 = 1.0f - std::pow(b1, (float) t), c2 = 1.0f - std::pow(b2, (float) t);
+    if (n) adamw_kernel<<<nblk(n), 256, 0, s>>>(p, g, m, v, n, lr, b1, b2, eps, wd, c1, c2, sq, max_norm, mask);
+}
+
+}   // namespace ik2::train
