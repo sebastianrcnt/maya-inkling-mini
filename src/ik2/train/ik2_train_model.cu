@@ -499,6 +499,27 @@ struct Trainer::Impl {
         zero(d_xf, TC, s);
         for (int s0 = 0, ci = 0; s0 < S; s0 += Sc, ++ci) {
             const int n = std::min(Sc, S - s0), nt = upload_tiles(ci);
+            if (moe_bwd_fast_on()) {
+                const int F = c.F;
+                if (!moe_bwd_fast(gu_mat(Ly), Ly.gu_base, dn_mat(Ly), Ly.dn_base, h_tx[ci], xf, c.C, slot_tok + s0, gu,
+                                  2 * F, d_moe, c.C, slot_tok + s0, sd_s + s0, dhu, F, dgu, ybuf, c.C,
+                                  [&](int a, int b) {
+                                      swiglu_fwd(gu + (size_t) a * 2 * F, b - a, F, sg_s + s0 + a, su_s + s0 + a,
+                                                 c.gate_cap, c.up_cap, hbuf + (size_t) a * F, s);
+                                  },
+                                  [&](int a, int b) {
+                                      float* dh = dhu + (size_t) a * F;
+                                      row_dot(dh, hbuf + (size_t) a * F, b - a, F, dw_slot + s0 + a, s);
+                                      row_scale(dh, wslot + s0 + a, b - a, F, s);
+                                      swiglu_bwd(gu + (size_t) a * 2 * F, b - a, F, sg_s + s0 + a, su_s + s0 + a,
+                                                 c.gate_cap, c.up_cap, dh, dgu + (size_t) a * 2 * F, s);
+                                  },
+                                  s))
+                    std::fprintf(stderr, "ik2_train: MoE backward scratch\n"), std::abort();
+                slots_to_tokens(ybuf, inv, T, c.K, s0, n, c.C, d_xf, s);
+                (void) nt;
+                continue;
+            }
             qgemm_grouped_h(gu_mat(Ly), false, Ly.gu_base, tile_g, tile_r0, tile_r1, h_tx[ci], xf, c.C, slot_tok + s0, gu,
                           2 * c.F, nullptr, 0.0f, s);
             swiglu_fwd(gu, n, c.F, sg_s + s0, su_s + s0, c.gate_cap, c.up_cap, hbuf, s);

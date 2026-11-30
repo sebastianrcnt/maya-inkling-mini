@@ -9,6 +9,7 @@
 #pragma once
 
 #include <vector>
+#include <functional>
 #include <cstddef>
 #include <cstdint>
 #include <cuda_runtime.h>
@@ -52,6 +53,13 @@ void qgemm_grouped_h(const QMat& W, bool trans, const uint8_t* const* base, cons
                      const int* tile_r1, const std::vector<int>& tiles_h, const float* A, int lda, const int* arow,
                      float* Cm, int ldc, const float* alpha, float beta, cudaStream_t s);
 void qgemm_release();
+/// fast mode's MoE backward with each batch of experts decoded once (see the .cu); false: not this mode (use the GEMMs)
+bool moe_bwd_fast_on();
+bool moe_bwd_fast(const QMat& Wg, const uint8_t* const* gb, const QMat& Wd, const uint8_t* const* db,
+                  const std::vector<int>& tiles, const float* x, int ldx, const int* xrow, float* gu, int ldgu,
+                  const float* dout, int ldo, const int* orow, const float* osc, float* dh, int lddh, const float* dgu,
+                  float* dx, int lddx, const std::function<void(int, int)>& mid1,
+                  const std::function<void(int, int)>& mid2, cudaStream_t s);
 /// host decode of one value of a matrix (tests)
 float qvalue_host(const QMat& m_host, int n, int k);
 

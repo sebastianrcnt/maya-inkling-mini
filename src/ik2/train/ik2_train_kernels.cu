@@ -10,6 +10,7 @@
 #include <cuda_fp16.h>
 
 #include <algorithm>
+#include <functional>
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
@@ -426,6 +427,21 @@ __global__ void split_rows_kernel(const float* __restrict__ A, int lda, const in
     const int r = blockIdx.x;
     const float* a = A + (size_t) (arow ? arow[r] : r) * lda;
     const float sc = rscale ? rscale[r] : 1.0f;
+    if ((K & 3) == 0 && ((uintptr_t) a & 15) == 0) {   // (4 at a time: the same values, fewer transactions)
+        const float4* a4 = (const float4*) a;
+        for (int k = threadIdx.x; k < K / 4; k += blockDim.x) {
+            float4 v = a4[k];
+            if (rscale) v.x *= sc, v.y *= sc, v.z *= sc, v.w *= sc;
+            __nv_bfloat16 h[4], l[4];
+            split_bf16(v.x, h[0], l[0]);
+            split_bf16(v.y, h[1], l[1]);
+            split_bf16(v.z, h[2], l[2]);
+            split_bf16(v.w, h[3], l[3]);
+            *(uint2*) (hi + (size_t) r * K + 4 * k) = *(const uint2*) h;
+            if (lo) *(uint2*) (lo + (size_t) r * K + 4 * k) = *(const uint2*) l;
+        }
+        return;
+    }
     for (int k = threadIdx.x; k < K; k += blockDim.x) {
         __nv_bfloat16 h, l;
         split_bf16(rscale ? a[k] * sc : a[k], h, l);
@@ -1013,6 +1029,127 @@ bool qgemm_cublas(const QMat& W, bool trans, const uint8_t* const* base, const s
             TCU(cudaEventRecord(ev_done[q], qs[q]));
             TCU(cudaStreamWaitEvent(s, ev_done[q], 0));
         }
+    }
+    TCU(cudaGetLastError());
+    return true;
+}
+
+// ---- fast mode's MoE backward (IK2_TRAIN_QBWD1, default 1): a batch of experts' gate/up and down decoded once each
+// (as stored, [N][K]) for the three GEMMs - gate/up recomputed, dh = dout W_d, d_x = d_gu W_gu - with the per-row work
+// between them (mid1, mid2) on the batch's rows.  cuBLAS takes the transposes
+namespace {
+struct BlasPool {
+    static constexpr int kMax = 8;
+    int n = 0;
+    cudaStream_t q[kMax];
+    cublasHandle_t h[kMax];
+    cudaEvent_t go, done[kMax];
+    void init() {
+        if (n) return;
+        n = std::max(1, std::min(kMax, getenv("IK2_TRAIN_QSTREAMS") ? std::atoi(getenv("IK2_TRAIN_QSTREAMS")) : 4));
+        for (int i = 0; i < n; ++i) {
+            TCU(cudaStreamCreateWithFlags(&q[i], cudaStreamNonBlocking));
+            TCB(cublasCreate(&h[i]));
+            TCB(cublasSetMathMode(h[i], CUBLAS_DEFAULT_MATH));
+            TCB(cublasSetStream(h[i], q[i]));
+            TCU(cudaEventCreateWithFlags(&done[i], cudaEventDisableTiming));
+        }
+        TCU(cudaEventCreateWithFlags(&go, cudaEventDisableTiming));
+    }
+    void fork(cudaStream_t s) {
+        TCU(cudaEventRecord(go, s));
+        for (int i = 0; i < n; ++i) TCU(cudaStreamWaitEvent(q[i], go, 0));
+    }
+    void join(cudaStream_t s) {
+        for (int i = 0; i < n; ++i) {
+            TCU(cudaEventRecord(done[i], q[i]));
+            TCU(cudaStreamWaitEvent(s, done[i], 0));
+        }
+    }
+};
+BlasPool g_pool;
+void decode_bf16(const QMat& W, const uint8_t* const* base, const int* ids, int n, __nv_bfloat16* dst, cudaStream_t s) {
+    const size_t rb = row_bytes(W.type, W.K);
+    const dim3 dg((unsigned) ((W.K + 63) / 64), (unsigned) ((W.N + 63) / 64), (unsigned) n);
+#define DQ(TY) dequant_bf16_kernel<TY><<<dg, 256, 0, s>>>((const uint8_t*) W.p, W.d, rb, base, ids, W.N, W.K, false, dst, nullptr)
+    switch (W.type) {
+        case kTF32: DQ(kTF32); break;
+        case kTF16: DQ(kTF16); break;
+        case kTBF16: DQ(kTBF16); break;
+        case kTQ8_0: DQ(kTQ8_0); break;
+        case kTNVFP4: DQ(kTNVFP4); break;
+        case kTQ8P: DQ(kTQ8P); break;
+        default: std::abort();
+    }
+#undef DQ
+}
+// rows [r0, r1) of C (row-major, ldc) = A' rows (bf16, [r1 - r0][Kd] from row 0) times W (decoded [N][K]) ^T, or W if trans
+void gemm_rows(const __nv_bfloat16* w, int N, int K, bool trans, const __nv_bfloat16* a, int m, float* c, int ldc,
+               float beta, int q) {
+    const float one = 1.0f;
+    if (!trans)   // C [m][N] = A [m][K] W^T
+        TCB(cublasGemmEx(g_pool.h[q], CUBLAS_OP_T, CUBLAS_OP_N, N, m, K, &one, w, CUDA_R_16BF, K, a, CUDA_R_16BF, K, &beta,
+                         c, CUDA_R_32F, ldc, CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT_TENSOR_OP));
+    else          // C [m][K] = A [m][N] W
+        TCB(cublasGemmEx(g_pool.h[q], CUBLAS_OP_N, CUBLAS_OP_N, K, m, N, &one, w, CUDA_R_16BF, K, a, CUDA_R_16BF, N, &beta,
+                         c, CUDA_R_32F, ldc, CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT_TENSOR_OP));
+}
+}  // namespace
+
+bool moe_bwd_fast_on_impl() {
+    static const bool on = !(getenv("IK2_TRAIN_QBWD1") && !std::atoi(getenv("IK2_TRAIN_QBWD1"))) &&
+                           !(getenv("IK2_TRAIN_QCUBLAS") && !std::atoi(getenv("IK2_TRAIN_QCUBLAS"))) &&
+                           !(getenv("IK2_TRAIN_QK") && !std::atoi(getenv("IK2_TRAIN_QK")));
+    return on && qgemm_mode() == 2;
+}
+bool moe_bwd_fast_impl(const QMat& Wg, const uint8_t* const* gb, const QMat& Wd, const uint8_t* const* db,
+                  const std::vector<int>& tiles, const float* x, int ldx, const int* xrow, float* gu, int ldgu,
+                  const float* dout, int ldo, const int* orow, const float* osc, float* dh, int lddh, const float* dgu,
+                  float* dx, int lddx, const std::function<void(int, int)>& mid1,
+                  const std::function<void(int, int)>& mid2, cudaStream_t s) {
+    if (tiles.empty()) return true;
+    g_pool.init();
+    std::vector<int> gid, g0, g1;
+    for (size_t i = 0; i < tiles.size(); i += 3) {
+        if (gid.empty() || gid.back() != tiles[i]) gid.push_back(tiles[i]), g0.push_back(tiles[i + 1]), g1.push_back(tiles[i + 2]);
+        else g0.back() = std::min(g0.back(), tiles[i + 1]), g1.back() = std::max(g1.back(), tiles[i + 2]);
+    }
+    const int ng = (int) gid.size();
+    const size_t mg = (size_t) Wg.N * Wg.K, md = (size_t) Wd.N * Wd.K;
+    const int G = (int) std::max<size_t>(1, qk_scratch_bytes() / ((mg + md) * 2));
+    int maxr = 0;
+    for (int b0 = 0; b0 < ng; b0 += G) maxr = std::max(maxr, g1[std::min(ng, b0 + G) - 1] - g0[b0]);
+    const int Kmax = std::max({Wg.K, Wd.N, Wg.N});
+    if (!qbuf(g_qa, (size_t) maxr * Kmax * 2) || !qbuf(g_qb, (mg + md) * 2 * (size_t) G) || !qbuf(g_qi, (size_t) ng * 4))
+        return false;
+    auto* ah = (__nv_bfloat16*) g_qa.p;
+    auto* bg = (__nv_bfloat16*) g_qb.p;
+    auto* bd = bg + mg * G;
+    int* ids = (int*) g_qi.p;
+    TCU(cudaMemcpyAsync(ids, gid.data(), (size_t) ng * 4, cudaMemcpyHostToDevice, s));
+    for (int b0 = 0; b0 < ng; b0 += G) {
+        const int n = std::min(G, ng - b0), R0 = g0[b0], R1 = g1[b0 + n - 1];
+        if (R1 <= R0) continue;
+        decode_bf16(Wg, gb, ids + b0, n, bg, s);
+        decode_bf16(Wd, db, ids + b0, n, bd, s);
+        auto run = [&](const __nv_bfloat16* w, size_t mat, int N, int K, bool trans, const float* A, int lda,
+                       const int* arow, const float* asc, float* C, int ldc) {
+            const int Kd = trans ? N : K;
+            split_rows_kernel<<<R1 - R0, 256, 0, s>>>(arow ? A : A + (size_t) R0 * lda, lda, arow ? arow + R0 : nullptr,
+                                                       Kd, ah, nullptr, asc ? asc + R0 : nullptr);
+            g_pool.fork(s);
+            for (int j = 0; j < n; ++j) {
+                const int r0 = g0[b0 + j], m = g1[b0 + j] - r0;
+                if (m > 0) gemm_rows(w + (size_t) j * mat, N, K, trans, ah + (size_t) (r0 - R0) * Kd, m,
+                                     C + (size_t) r0 * ldc, ldc, 0.0f, j % g_pool.n);
+            }
+            g_pool.join(s);
+        };
+        run(bg, mg, Wg.N, Wg.K, false, x, ldx, xrow, nullptr, gu, ldgu);
+        mid1(R0, R1);
+        run(bd, md, Wd.N, Wd.K, true, dout, ldo, orow, osc, dh, lddh);
+        mid2(R0, R1);
+        run(bg, mg, Wg.N, Wg.K, true, dgu, ldgu, nullptr, nullptr, dx, lddx);
     }
     TCU(cudaGetLastError());
     return true;
@@ -2621,6 +2758,16 @@ void adamw(float* p, const float* g, float* m, float* v, size_t n, float lr, flo
            int t, const float* sq, float max_norm, const uint8_t* mask, cudaStream_t s) {
     const float c1 = 1.0f - std::pow(b1, (float) t), c2 = 1.0f - std::pow(b2, (float) t);
     if (n) adamw_kernel<<<nblk(n), 256, 0, s>>>(p, g, m, v, n, lr, b1, b2, eps, wd, c1, c2, sq, max_norm, mask);
+}
+
+bool moe_bwd_fast_on() { return moe_bwd_fast_on_impl(); }
+bool moe_bwd_fast(const QMat& Wg, const uint8_t* const* gb, const QMat& Wd, const uint8_t* const* db,
+                  const std::vector<int>& tiles, const float* x, int ldx, const int* xrow, float* gu, int ldgu,
+                  const float* dout, int ldo, const int* orow, const float* osc, float* dh, int lddh, const float* dgu,
+                  float* dx, int lddx, const std::function<void(int, int)>& mid1,
+                  const std::function<void(int, int)>& mid2, cudaStream_t s) {
+    return moe_bwd_fast_impl(Wg, gb, Wd, db, tiles, x, ldx, xrow, gu, ldgu, dout, ldo, orow, osc, dh, lddh, dgu, dx, lddx,
+                             mid1, mid2, s);
 }
 
 }   // namespace ik2::train
