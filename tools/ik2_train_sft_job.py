@@ -76,12 +76,13 @@ def main():
     ap.add_argument("--pairs", type=int, default=1400)
     ap.add_argument("--held", type=int, default=105)
     ap.add_argument("--epochs", type=int, default=3)
-    ap.add_argument("--batch", type=int, default=64)
+    ap.add_argument("--batch", type=int, default=16)
     ap.add_argument("--rank", type=int, default=32)
     ap.add_argument("--lr", type=float, default=2e-4)
     ap.add_argument("--max-len", type=int, default=4096)
     ap.add_argument("--seed", type=int, default=11)
     ap.add_argument("--json")
+    ap.add_argument("--show", type=int, default=0, help="print this many held-out answers (synthetic) at the end")
     a = ap.parse_args()
     rng = random.Random(a.seed)
     n_places = max(1, a.pairs // (2 * len(ATTR)))
@@ -133,6 +134,8 @@ def main():
               f"{hl:.4f}; {ntok / max(ttrain, 1e-9):.0f} training tok/s in forward_backward, "
               f"{time.time() - t0:.0f} s wall", flush=True)
     rec["acc_after"] = accuracy()
+    for q, v in held_q[:a.show]:
+        print(f"  Q {q!r} want {v!r} got {s.sample([{'role': 'user', 'content': q}], max_tokens=32)!r}", flush=True)
     rec["wall"] = time.time() - t0
     rec["train_tok_s"] = ntok / max(ttrain, 1e-9)
     rec["tokens"] = ntok
