@@ -2142,6 +2142,10 @@ void attn_bwd(const AttnShape& a, const float* q, const float* k, const float* v
               const float* proj, const float* dout, float* dq, float* dk, float* dv, float* dr, float* dsink,
               float* scratch, int q_chunk, cudaStream_t s, const float* lse) {
     const bool fl = lse && flash_ok(a);   // (the forward ran fused: its log-sum-exp gives the probabilities)
+    if (fl) {   // (fused probabilities: smaller query chunks cost little and skip more of the masked rectangle)
+        static const int qb = getenv("IK2_TRAIN_QCHUNK_BWD") ? std::atoi(getenv("IK2_TRAIN_QCHUNK_BWD")) : 0;
+        if (qb >= 16 && qb < q_chunk) q_chunk = qb;
+    }
     const int HD = a.H * a.D, KD = a.KV * a.D, GQA = a.H / a.KV;
     zero(dk, (size_t) a.T * KD, s);
     zero(dv, (size_t) a.T * KD, s);
