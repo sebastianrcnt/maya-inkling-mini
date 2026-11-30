@@ -3444,7 +3444,7 @@ class Service:
                 out["tokens"] += int(f["tokens"])
                 out["seconds"] += float(f["s"])
                 out.update(T=int(f["T"]), vram_work=int(f["vram_work"]), vram_ckpt=int(f["vram_ckpt"]),
-                           lent=f["lent"] == "1")
+                           lent=f["lent"] == "1", lent_bytes=int(f.get("lent_bytes", 0)))
             path.unlink(missing_ok=True)
         out["mean_loss"] = out["loss"] / out["weight"] if out["weight"] else None
         if backward:

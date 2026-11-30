@@ -217,7 +217,9 @@ struct TrainJob {
 };
 std::map<std::string, std::unique_ptr<TrainJob>> g_tjobs;
 TrainJob* g_tres = nullptr;   // the session holding VRAM
+size_t g_kv_rows_used = 0;    // the serve loop's: the K / V rows in use (train_lend lends the pages past them)
 bool g_tlent = false;
+size_t g_tlent_bytes = 0;
 tr::TModel g_tview;
 std::vector<const uint8_t**> g_tview_tabs;
 bool g_tview_ok = false;
@@ -244,7 +246,7 @@ std::string train_pause() {
     CU(cudaDeviceSynchronize());
     if (g_tlent) {
         std::string err;
-        if (!vision_reclaim(err)) return "the K / V cache was not reclaimed: " + err;
+        if (!train_reclaim(err)) return "the K / V cache was not reclaimed: " + err;
         g_tlent = false;
     }
     return "";
@@ -255,11 +257,10 @@ std::string train_resume(Model& M, TrainJob& J, int T) {
     if (g_tres == &J && J.trn && J.T == T) return "";
     if (std::string e = train_pause(); !e.empty()) return e;
     use_dev(M.L[0].dev);
-    if (vision_lend_bytes() > 0) {   // (the full layers' K / V tails: the Trainer's room, the rows kept on the host)
+    {   // (the full layers' K / V pages past the conversation's rows: the Trainer's room; none where not set up)
         size_t lent = 0;
         std::string err;
-        if (!vision_lend(lent, err)) return "lending the K / V cache: " + err;
-        g_tlent = true;
+        if (train_lend(g_kv_rows_used, lent, err)) g_tlent = true, g_tlent_bytes = lent;
     }
     tr::TrainOpts o;
     o.T = T;
@@ -454,8 +455,8 @@ std::string train_fb(Model& M, std::istringstream& in) {
     CU(cudaStreamSynchronize(g_s));
     const auto& st = J.trn->stats();
     std::printf("TRAIN_FB_OK %s loss=%.6f weight=%.6f targets=%d tokens=%zu sequences=%zu rows=%zu T=%d s=%.3f "
-                "vram_work=%zu vram_ckpt=%zu lent=%d\n", J.name.c_str(), loss, wsum, n_tgt, n_tok, seqs.size(),
-                rows.size(), T, now() - t0, st.vram_work, st.vram_ckpt, g_tlent ? 1 : 0);
+                "vram_work=%zu vram_ckpt=%zu lent=%d lent_bytes=%zu\n", J.name.c_str(), loss, wsum, n_tgt, n_tok,
+                seqs.size(), rows.size(), T, now() - t0, st.vram_work, st.vram_ckpt, g_tlent ? 1 : 0, g_tlent_bytes);
     return "";
 }
 
