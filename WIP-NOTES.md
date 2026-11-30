@@ -48,3 +48,30 @@ Kernels: gate/up ~80 TOPS, down ~85 TOPS (int8 peak 284): latency- and issue-bou
   - after KG32: KL 7.02e-3, top-1 97.17%, ppl 3.9418
 - Next lever, not done: cut decode instructions per value, or amortize decode over more tokens a block (BT 256 needs
   more accumulator registers than sm_86 gives at this tile).
+
+## Prefill attention (feat/ik2-prefill-attn, 924e8a25): GQA-shared FP8 flash kernel
+
+- Where the time went (IK2_PROF phases, 3090, heretic Q4 config, I8 on):
+  - 64K: global layers' attention core 4.37 s vs sliding 1.65 s.
+  - 160K: global 25.7 s vs sliding 4.1 s.
+  - The global layers (8 visits) dominate. The FP8 flash kernel ran at about 54 TFLOPS useful, with 1 block (4 warps) per
+    SM: 88 KB of shared memory, and each of a group's 3 heads loaded and converted the same K/V tile.
+- IK2_ATTN_GQA:
+  - What it does: one block per K/V head handles its 3 query heads x 64 queries (12 warps, 90 KB). The FP8 tile is
+    converted to FP16 once per group, and the next tile's bytes wait in registers.
+  - It keeps attn_flash's blocks, splits and order of sums, so the output is bit-identical (nat8k logprobs = production).
+  - Global layers at 32K: 3.89 -> 3.00 ms (54 -> 69 TFLOPS).
+  - Modes: 2 = all layers, 1 = global layers only.
+- e2e tok/s, production -> IK2_ATTN_GQA=2:
+  - 8K: 4616 -> 4664
+  - 64K: 3910 -> 4100
+  - 160K: 2895 -> 3186
+  - Decode 230 -> 232.
+- Attention core after: 64K global 3.47 s / sliding 1.63 s; 160K global 20.1 s / sliding 4.0 s.
+- Tried and left off:
+  - IK2_ATTN_PVH (P V with FP16 accumulation): +15% on the 3060 Ti, -5..10% on the 3090.
+  - A 48-query, 9-warp GQA variant: not bit-identical. Any non-identical change gives about 3e-3 KL on nat8k even with
+    I8 off, since tiny differences flip near-tie expert routing.
+- Next lever, not done: the relative-bias table, a cuBLAS GEMM plus a 50 MB table per 512 queries (about 0.07 ms per
+  launch on the 3090), and the split combine. Together about 0.9 s at 64K. Removing them needs the bias computed in the
+  kernel, which changes the numbers.
