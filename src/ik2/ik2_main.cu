@@ -25,6 +25,9 @@
 #include "ik2_cpu_deep.hpp"
 #include "ik2_draft.hpp"
 #include "ik2_kernels.cuh"
+#ifdef IK2_TRAIN
+#include "train/ik2_train_model.cuh"
+#endif
 #include "strata/artifact/gguf_reader.hpp"
 
 #include <cublas_v2.h>
@@ -4924,6 +4927,10 @@ void embed_row(Model& M, int t, float* raw, float* out) {
     k::rms(raw, M.embd_norm, 1, C, M.c.eps, out, g_s);
 }
 
+#ifdef IK2_TRAIN
+#include "train/ik2_train_bridge.inc"
+#endif
+
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -4933,6 +4940,9 @@ int main(int argc, char** argv) {
     std::vector<int> eos_ids;                 // --eos a,b: the tokens a request ends at (Maya's protocol)
     double cache_gb = 60;
     int image_token = 200054;   // --image-token: Inkling 2's <|unused_200054|>, the template's placeholder of a picture
+#ifdef IK2_TRAIN
+    TrainCli tcli;   // --train-*: LoRA SFT steps over --tokens (src/ik2/train/ik2_train_bridge.inc)
+#endif
     for (int i = 1; i < argc; ++i) {
         const std::string a = argv[i];
         auto next = [&]() -> std::string {
@@ -4972,6 +4982,17 @@ int main(int argc, char** argv) {
         }
         else if (a == "--image-token") image_token = std::atoi(next().c_str());
         else if (a == "--dump") dump = next();
+#ifdef IK2_TRAIN
+        else if (a == "--train-steps") tcli.steps = std::atoi(next().c_str());
+        else if (a == "--train-from") tcli.from = std::atoi(next().c_str());
+        else if (a == "--train-lr") tcli.lr = (float) std::atof(next().c_str());
+        else if (a == "--train-rank") tcli.rank = std::atoi(next().c_str());
+        else if (a == "--train-alpha") tcli.alpha = (float) std::atof(next().c_str());
+        else if (a == "--train-clip") tcli.max_norm = (float) std::atof(next().c_str());
+        else if (a == "--train-q-chunk") tcli.q_chunk = std::atoi(next().c_str());
+        else if (a == "--train-ckpt") tcli.host_ckpt = next() != "vram";
+        else if (a == "--train-out") tcli.out = next();
+#endif
         else die("unknown argument " + a);
     }
     g_prof = getenv("IK2_PROF") && std::atoi(getenv("IK2_PROF"));
@@ -6066,6 +6087,12 @@ int main(int argc, char** argv) {
         return v;
     };
 
+#ifdef IK2_TRAIN
+    if (tcli.steps > 0) {
+        if (serve) die("--train-steps runs over --tokens, not with --serve");
+        return train_cli(M, prompt, tcli);
+    }
+#endif
     if (serve && serve_maya && g_parallel > 1) {
         // Multi-slot continuous batching server (--serve --parallel N): speaks Maya's multi protocol
         // ("READY <ctx> stop multi=<N>", GEN/GENI with rid=<id>, PP/T/DONE/ERR with <rid>, STOP <rid>, STOP, QUIT).
