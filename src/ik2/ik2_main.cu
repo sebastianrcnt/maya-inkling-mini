@@ -9428,7 +9428,10 @@ int main(int argc, char** argv) {
                 const uint64_t avail = host_ram_avail();
                 const uint64_t margin = getenv("IK2_RAM_MARGIN_GB") ? (uint64_t) (std::atof(getenv("IK2_RAM_MARGIN_GB")) * GiB)
                                                                      : ik2::ssd::default_margin(total);
-                const uint64_t budget = ik2::ssd::ram_budget(avail, margin);
+                // (the session cache fills later, IK2_SESSION_CACHE_GB of RAM at most: kept out of the budget too)
+                const char* sce = getenv("IK2_SESSION_CACHE_GB");
+                const uint64_t sess = sce && *sce ? (uint64_t) (std::max(0.0, std::atof(sce)) * GiB) : 0;
+                const uint64_t budget = ik2::ssd::ram_budget(avail, margin + sess);
                 size_t max_sb = 0;
                 for (int l = 0; l < c.n_layer; ++l) max_sb = std::max(max_sb, M.L[l].slot_bytes);
                 // (the read cache: IK2_SSD_CACHE_GB, else a tenth of the budget - between 128 experts and 8 GiB)
@@ -9467,11 +9470,12 @@ int main(int argc, char** argv) {
                     g_ssd.on = n_d > 0;
                     std::printf("expert placement: VRAM %llu experts (%.1f GiB, %.0f%% of the profile's picks), RAM %llu "
                                 "pinned (%.1f GiB, %.0f%%), disk %llu (%.1f GiB, %.0f%%) read from the model's files as "
-                                "tokens pick them%s; RAM for experts %.1f GiB (MemAvailable %.1f less a margin of %.1f%s)\n",
+                                "tokens pick them%s; RAM for experts %.1f GiB (MemAvailable %.1f less a margin of %.1f and the "
+                                "session cache's %.1f%s)\n",
                                 (unsigned long long) n_v, b_v / GiB, 100.0 * pk_v / pk_all, (unsigned long long) n_r,
                                 got / GiB, 100.0 * pk_r / pk_all, (unsigned long long) n_d, b_d / GiB,
                                 100.0 * pk_d / pk_all, off_value.empty() ? " (no profile: IK2_WARM ranks them)" : "",
-                                budget / GiB, avail / GiB, margin / GiB, rs && *rs ? "; IK2_RAM_STORE_GB caps the pinned" : "");
+                                budget / GiB, avail / GiB, margin / GiB, sess / GiB, rs && *rs ? "; IK2_RAM_STORE_GB caps the pinned" : "");
                     if (!g_ssd.on) std::printf("expert placement: none on disk - the SSD tier is off\n");
                     if (g_ssd.on && g_off_draft) {
                         std::printf("NOTE maya-ik2: drafting is off with the SSD tier (its verify window reads every miss "
@@ -9531,7 +9535,7 @@ int main(int argc, char** argv) {
                         CU(cudaHostGetDevicePointer((void**) &g_ssd.box.job, g_ssd.job_h, 0));
                         CU(cudaHostGetDevicePointer((void**) &g_ssd.box.done, g_ssd.done_h, 0));
                         CU(cudaHostGetDevicePointer((void**) &g_ssd.box.ahead, g_ssd.ahead_h, 0));
-                        g_ssd.ahead_n = std::clamp(getenv("IK2_SSD_AHEAD") ? std::atoi(getenv("IK2_SSD_AHEAD")) : c.K, 0,
+                        g_ssd.ahead_n = std::clamp(getenv("IK2_SSD_AHEAD") ? std::atoi(getenv("IK2_SSD_AHEAD")) : std::max(1, c.K / 2), 0,
                                                    ik2::ssd::kAheadMax);
                         g_ssd.server = std::make_unique<ik2::ssd::Server>(
                             *g_ssd.store, (ik2::ssd::SsdJob*) g_ssd.job_h, (ik2::ssd::SsdDone*) g_ssd.done_h,
