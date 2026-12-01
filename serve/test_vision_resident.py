@@ -264,5 +264,59 @@ class ResidentAbsentCard(unittest.TestCase):
             r.close()
 
 
+
+# a worker that starts a child and never says READY (or says it, then hangs on the probe); both write their pids
+HANG = r'''
+import os, subprocess, sys, time
+child = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(3600)"])
+open(os.environ["PIDS"], "w").write(f"{os.getpid()} {child.pid}")
+if os.environ.get("READY"):
+    print("READY 4", flush=True)
+time.sleep(3600)
+'''
+
+
+@unittest.skipIf(os.name == "nt", "process groups")
+class WorkerLeak(unittest.TestCase):
+    """A start or a probe that times out ends the worker (and what it started) before the next try."""
+
+    def check(self, ready):
+        tmp = Path(tempfile.mkdtemp(prefix="maya-resident-leak-"))
+        self.addCleanup(shutil.rmtree, tmp, True)
+        (tmp / "hang.py").write_text(HANG)
+        pids = tmp / "pids"
+
+        class Fallback:
+            args = [sys.executable, "-u", str(tmp / "hang.py")]
+            dir = tmp
+        routed = vision_resident.RoutedVision(Fallback(), "GPU-test", start=False, timeout_s=1,
+                                              env={**os.environ, "PIDS": str(pids), "READY": "1" if ready else ""})
+        with mock.patch.object(vision_resident, "nvidia_smi", lambda *a, **k: None), \
+                mock.patch.object(vision_resident.ResidentWorker, "START_TIMEOUT_S", 1.0):
+            with self.assertRaises(vision_resident.WorkerDown):
+                routed._start_worker()
+        self.assertIsNone(routed.worker)
+        for pid in map(int, pids.read_text().split()):
+            for _ in range(50):
+                try:
+                    os.kill(pid, 0)
+                except ProcessLookupError:
+                    break
+                try:                                     # (reaped already, or a zombie of ours)
+                    if os.waitpid(pid, os.WNOHANG) != (0, 0):
+                        break
+                except ChildProcessError:
+                    pass
+                time.sleep(0.1)
+            else:
+                self.fail(f"process {pid} was left running")
+
+    def test_start_timeout(self):
+        self.check(ready=False)
+
+    def test_probe_timeout(self):
+        self.check(ready=True)
+
+
 if __name__ == "__main__":
     unittest.main()

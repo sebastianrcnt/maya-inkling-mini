@@ -25,6 +25,7 @@ import contextlib
 import hashlib
 import os
 import queue
+import signal
 import struct
 import subprocess
 import threading
@@ -96,12 +97,19 @@ class ResidentWorker:
                 self.lines.put(line)
         self.lines.put(None)
 
-    def start(self, timeout: float = 180.0):
+    START_TIMEOUT_S = 180.0
+
+    def start(self, timeout: float | None = None):
+        # (a process group of its own on POSIX: kill() ends whatever it started too)
         self.proc = subprocess.Popen(self.args, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
                                      stderr=self.log or subprocess.DEVNULL, text=True, encoding="utf-8", bufsize=1,
-                                     env=self.env)
+                                     env=self.env, start_new_session=os.name != "nt")
         threading.Thread(target=self._read, args=(self.proc,), daemon=True, name="vision-resident-out").start()
-        line = self._get(timeout)
+        try:
+            line = self._get(self.START_TIMEOUT_S if timeout is None else timeout)
+        except WorkerDown:                               # (no READY in time: it must not stay behind)
+            self.kill()
+            raise
         if not line.startswith("READY"):
             self.kill()
             raise WorkerDown("did not start: " + line.strip())
@@ -147,6 +155,9 @@ class ResidentWorker:
                     p.wait(timeout=10)
         except Exception:   # noqa: BLE001 - gone either way
             pass
+        if os.name != "nt":                              # (what it started, in its group)
+            with contextlib.suppress(OSError):
+                os.killpg(p.pid, signal.SIGKILL)
         for f in (p.stdin, p.stdout):
             with contextlib.suppress(Exception):
                 f.close()
@@ -241,16 +252,11 @@ class RoutedVision:
         w = ResidentWorker(self.fallback.args, self._env, self.device, self._log)
         self.counts["starts"] += 1
         t0 = time.monotonic()
-        w.start()
-        after = gpu_used_mib(self.device)
-        # on its card? (no GPU visible to it: mtmd quietly runs the encoder on the CPU - ~10x slower)
-        if before is not None and after is not None and after - before < 256:
+        try:
+            after = self._check_worker(w, before)
+        except BaseException:                            # a timeout or a failed check: the worker is ended first
             w.kill()
-            raise WorkerDown(f"it does not hold memory on {self.device} ({before} -> {after} MiB): not on the GPU")
-        line = w.ask(f"ENC {self._probe_file()} {self.dir / 'resident-probe.sve'}", self.timeout_s)
-        if not line.startswith("OK"):
-            w.kill()
-            raise WorkerDown("the probe picture failed: " + line)
+            raise
         with self.lock:
             self.worker = w
             self.vram_mib = None if before is None or after is None else after - before
@@ -258,6 +264,19 @@ class RoutedVision:
         print(f"[maya] images: the vision encoder is resident on {self.device} (started in "
               f"{time.monotonic() - t0:.1f} s, {self.vram_mib if self.vram_mib is not None else '?'} MiB there); the "
               "model lends it no memory while that card answers", flush=True)
+
+    def _check_worker(self, w, before):
+        """Start `w`, then: on its card, and a probe picture through it (WorkerDown otherwise) -> the card's used MiB
+        after the start."""
+        w.start()
+        after = gpu_used_mib(self.device)
+        # on its card? (no GPU visible to it: mtmd quietly runs the encoder on the CPU - ~10x slower)
+        if before is not None and after is not None and after - before < 256:
+            raise WorkerDown(f"it does not hold memory on {self.device} ({before} -> {after} MiB): not on the GPU")
+        line = w.ask(f"ENC {self._probe_file()} {self.dir / 'resident-probe.sve'}", self.timeout_s)
+        if not line.startswith("OK"):
+            raise WorkerDown("the probe picture failed: " + line)
+        return after
 
     def _probe_file(self) -> Path:
         p = self.dir / "resident-probe.png"
