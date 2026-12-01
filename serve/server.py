@@ -5601,12 +5601,36 @@ class Service:
             if guard.events and guard.events[-1].kind == loop_guard.STOP:
                 yield LOOP_STOP                         # (run(): the answer ends here, finish "stop")
 
+    # the sampler options an engine reads none of (ik2's GEN line: temperature, top_p, top_k, seed only), with the value
+    # that changes nothing
+    IGNORED_SAMPLING = {"ik2": {"min_p": 0.0, "presence_penalty": 0.0, "frequency_penalty": 0.0,
+                                "repetition_penalty": 1.0}}
+
+    def _unsupported_sampling(self, sampling):
+        """-> (sampling without the options this engine ignores, warnings).  They used to be dropped silently; they
+        still are (Maya's own page sends min_p, and a run config's or the shared settings' defaults may hold any of
+        them), but the answer says so ("warnings", and one log line)."""
+        kind = (getattr(self.engine, "info", None) or {}).get("engine_kind")
+        ignored = self.IGNORED_SAMPLING.get(kind)
+        if not ignored or not sampling:
+            return sampling, []
+        dropped = [k for k, neutral in ignored.items()
+                   if isinstance(sampling.get(k), (int, float)) and not isinstance(sampling.get(k), bool)
+                   and float(sampling[k]) != neutral]
+        if not dropped:
+            return sampling, []
+        msg = (f"this engine ({kind}) does not support {', '.join(dropped)}: "
+               f"{'it was' if len(dropped) == 1 else 'they were'} ignored")
+        print(f"[maya] {msg}", flush=True)
+        return {k: v for k, v in sampling.items() if k not in dropped}, [msg]
+
     def run(self, ids, thinking, tools, max_new, sampling, cancel) -> Iterator[tuple[str, object]]:
         """Yields ("event", Event) as text arrives, then ("done", {"finish": .., "completion_tokens": ..})."""
         defaults = {**self.sampling_defaults, **self.shared}   # the config's, then the Chat settings shared with apps
         if defaults:                   # the request's own fields win (explicit 0 stays greedy)
             req_values = {k: v for k, v in (sampling or {}).items() if v is not None}
             sampling = {**defaults, **req_values}
+        sampling, warnings = self._unsupported_sampling(sampling)
         responses = (sampling or {}).get("_responses") is True
         single_tool = responses and (sampling or {}).get("parallel_tool_calls") is False
         def new_parser(in_thinking=None):
@@ -6218,7 +6242,8 @@ class Service:
         self._say_malformed(parser)
         yield "done", {"finish": finish, "completion_tokens": n, "reasoning_tokens": reasoning_tokens,
                        "reused": (timings or {}).get("cache_n", 0),
-                       "timings": timings, "stop_sequence": matched if finish == "stop" else None}
+                       "timings": timings, "stop_sequence": matched if finish == "stop" else None,
+                       **({"warnings": warnings} if warnings else {})}
 
 
 CALL_SUMS = ("generated", "decode_ms", "drafts_accepted", "drafts_offered", "hits", "lookups",
@@ -6492,6 +6517,8 @@ def openai_chunks(svc: Service, req: dict, ids, thinking, tools, max_new, cancel
                              "prompt_tokens_details": {"cached_tokens": x.get("reused") or 0}}
             if x.get("timings"):
                 last["timings"] = x["timings"]          # llama.cpp's field: the speed its clients show
+            if x.get("warnings"):
+                last["warnings"] = x["warnings"]        # (sampler options the engine ignored)
             yield last
 
 
@@ -6730,6 +6757,8 @@ def openai_collect(chunks, logprobs: bool = False) -> dict:
                                          **({"reasoning_content": lp_reasoning} if lp_reasoning else {})}
     if last.get("timings"):
         out["timings"] = last["timings"]
+    if last.get("warnings"):
+        out["warnings"] = last["warnings"]
     return out
 
 
