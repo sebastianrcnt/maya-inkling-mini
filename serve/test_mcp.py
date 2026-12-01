@@ -201,6 +201,92 @@ class HttpClient(unittest.TestCase):
         self.assertIn("could not reach", self.hub.servers["down"].error)
 
 
+class Robust(unittest.TestCase):
+    """An expired session (one retry), an unknown tool (the list again), the periodic refresh, the stable order."""
+
+    def setUp(self):
+        self.saved = list(fake.TOOLS)
+        self.log = tempfile.NamedTemporaryFile(delete=False, suffix=".jsonl")
+        self.log.close()
+        os.environ["FAKE_MCP_LOG"] = self.log.name
+        self.httpd = fake.http_server(0)
+        self.url = f"http://127.0.0.1:{self.httpd.server_address[1]}/mcp"
+        self.hub = None
+
+    def tearDown(self):
+        fake.TOOLS[:] = self.saved
+        if self.hub:
+            self.hub.close()
+        self.httpd.shutdown()
+        self.httpd.server_close()
+        del os.environ["FAKE_MCP_LOG"]
+        os.unlink(self.log.name)
+
+    def hub_of(self, servers, **settings):
+        self.hub = McpHub(servers, {"timeout_s": 5, **settings})
+        self.hub.start(wait=True)
+        self.hub.routes()
+        return self.hub
+
+    def calls(self, name):
+        return [json.loads(x) for x in Path(self.log.name).read_text().splitlines() if f'"call": "{name}"' in x]
+
+    def test_expired_session_retried_once(self):
+        hub = self.hub_of({"web": {"url": self.url}})
+        self.httpd.sessions.clear()                                    # the server forgot the session
+        r = hub.call("web__echo", {"text": "again"})
+        self.assertEqual((r["ok"], r["text"]), (True, "again"))
+        self.assertEqual(len(self.calls("echo")), 1)                  # it ran once: the 404 ran nothing
+        self.assertIn('"refused": "tools/call"', Path(self.log.name).read_text())   # (it was refused first)
+
+    def test_other_failures_are_not_retried(self):
+        hub = self.hub_of({"web": {"url": self.url}}, timeout_s=1.0)
+        r = hub.call("web__sleep", {"seconds": 3})
+        self.assertIn("timed out", r["text"])
+        time.sleep(2.5)
+        self.assertEqual(len(self.calls("sleep")), 1)
+
+    def test_unknown_tool_refreshes_the_list(self):
+        hub = self.hub_of({"web": {"url": self.url}})
+        fake.TOOLS[:] = [t for t in fake.TOOLS if t["name"] != "add"]   # the server dropped a tool
+        r = hub.call("web__add", {"a": 1, "b": 2})
+        self.assertFalse(r["ok"])
+        self.assertIn("unknown tool", r["text"])                    # the model gets the error as before
+        for _ in range(100):
+            if "web__add" not in hub.routes():
+                break
+            time.sleep(0.05)
+        self.assertNotIn("web__add", hub.routes())                  # ... and the next turn the new list
+        self.assertIn("web__echo", hub.routes())
+
+    def test_periodic_refresh(self):
+        hub = self.hub_of({"web": {"url": self.url}}, tools_refresh_s=0.5)
+        s = hub.servers["web"]
+        before = s.tools
+        time.sleep(2.2)
+        self.assertIs(s.tools, before)                              # unchanged: the same list kept
+        fake.TOOLS.append({"name": "extra", "description": "new", "inputSchema": {"type": "object"}})
+        for _ in range(60):
+            if "web__extra" in hub.routes():
+                break
+            time.sleep(0.1)
+        self.assertIn("web__extra", hub.routes())
+
+    def test_ttl_from_the_server(self):
+        hub = self.hub_of({"m": stdio("--modern")})
+        self.assertEqual(hub.servers["m"].ttl_s, 60.0)              # (the fake's ttlMs: 60000)
+
+    def test_stable_order(self):
+        a = McpHub({"zeta": stdio(), "alpha": stdio("--page", "4")}, {"timeout_s": 5})
+        a.start(wait=True)
+        try:
+            names = [t["name"] for t in a.template_tools()]
+        finally:
+            a.close()
+        want = [f"{srv}__{n}" for srv in ("alpha", "zeta") for n in sorted(t["name"] for t in fake.TOOLS)]
+        self.assertEqual(names, want)
+
+
 class Config(unittest.TestCase):
     def test_both_spellings_and_the_file(self):
         with tempfile.TemporaryDirectory() as d:

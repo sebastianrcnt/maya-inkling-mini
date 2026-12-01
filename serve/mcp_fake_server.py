@@ -7,7 +7,8 @@ Tools: echo (returns its text), fail (a tool error, isError), sleep (answers aft
 die (the process exits mid-call), add (two integers), image (a generated PNG pattern, and a text block), ask (MCP
 2026-07-28's input_required).  tools/list pages two tools at a time (`--page N`), so the client's pagination is
 exercised.  `--crash-at-start` exits before answering anything.  With FAKE_MCP_LOG set, the server appends what it saw
-(calls, cancellations, each request's method and protocol) to that file, one JSON line each.
+(calls, cancellations, each request's method and protocol) to that file.  A call to a tool not in TOOLS answers
+-32602 "unknown tool"; over HTTP an unknown session id answers 404, one JSON line each.
 
 Protocol: 2025-06-18 (initialize, a session over HTTP) by default; `--modern` also speaks 2026-07-28 (server/discover
 lists it; a request with its `_meta` is answered statelessly, with `resultType`; over HTTP its headers are checked);
@@ -109,6 +110,8 @@ def handle(msg: dict):
     if method == "tools/call":
         name, args = params.get("name"), params.get("arguments") or {}
         log({"call": name, "arguments": args})
+        if name not in {t["name"] for t in TOOLS}:      # (a test may take one out of the list)
+            return {"jsonrpc": "2.0", "id": rid, "error": {"code": -32602, "message": f"unknown tool {name}"}}
         if name == "echo":
             result = text(str(args.get("text", "")))
         elif name == "fail":
@@ -187,8 +190,10 @@ def http_server(port: int = 0) -> ThreadingHTTPServer:
             msg = json.loads(self.rfile.read(int(self.headers.get("Content-Length", 0))))
             if MODE["modern"] and self.headers.get("MCP-Protocol-Version") == MODERN:
                 return self._modern(msg)
-            if msg.get("method") != "initialize" and self.headers.get("Mcp-Session-Id") not in sessions:
-                self.send_response(400)
+            sid = self.headers.get("Mcp-Session-Id")
+            if msg.get("method") != "initialize" and sid not in sessions:
+                log({"refused": msg.get("method"), "session": sid})
+                self.send_response(404 if sid else 400)   # (an unknown session: it expired)
                 self.end_headers()
                 return
             r = handle(msg)
@@ -242,6 +247,7 @@ def http_server(port: int = 0) -> ThreadingHTTPServer:
             self.end_headers()
 
     httpd = _Quiet(("127.0.0.1", port), H)
+    httpd.sessions = sessions                           # (a test ends them: the next request gets 404)
     threading.Thread(target=httpd.serve_forever, daemon=True).start()
     return httpd
 

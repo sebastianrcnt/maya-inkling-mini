@@ -47,7 +47,7 @@ def modern_meta() -> dict:
     return {"io.modelcontextprotocol/protocolVersion": MODERN, "io.modelcontextprotocol/clientCapabilities": {},
             "io.modelcontextprotocol/clientInfo": {"name": CLIENT_INFO["name"], "version": CLIENT_INFO["version"]}}
 DEFAULTS = {"timeout_s": 60.0, "max_result_chars": 20000, "max_rounds": 8, "start_timeout_s": 120.0,
-            "max_images": 4, "max_image_bytes": 5_000_000}
+            "max_images": 4, "max_image_bytes": 5_000_000, "tools_refresh_s": 300.0}
 # the pictures a tool result may hand the model (the vision encoder's formats); others stay a placeholder
 IMAGE_TYPES = ("image/png", "image/jpeg", "image/webp", "image/gif")
 
@@ -58,6 +58,10 @@ class McpError(RuntimeError):
     def __init__(self, message: str, code=None, data=None):
         super().__init__(message)
         self.code, self.data = code, data
+
+
+class McpSessionExpired(McpError):
+    """A 2025-06-18 HTTP server answered 404 to the session: the request never ran (safe to send again)."""
 
 
 class McpTimeout(McpError):
@@ -341,6 +345,12 @@ class HttpTransport:
                 detail = e.read().decode("utf-8", "replace")[:300]
             except OSError:
                 pass
+            if e.code == 404 and self.session and not self.modern:   # the session expired: nothing ran
+                self.broken = McpSessionExpired("the server ended the session")
+                if slot is None:
+                    raise self.broken from None
+                slot.error = self.broken
+                return
             try:                                         # a JSON-RPC error in the body (2026-07-28's 400s, 404s)
                 body = json.loads(detail)
                 if isinstance(body, dict) and isinstance(body.get("error"), dict) and slot is not None:
@@ -348,8 +358,6 @@ class HttpTransport:
                     return
             except ValueError:
                 pass
-            if e.code == 404 and self.session:           # the session expired: a restart starts a new one
-                self.broken = McpError("the server ended the session")
             err = McpError(f"HTTP {e.code} {e.reason}{': ' + detail if detail else ''}")
             if slot is None:
                 raise err from None
@@ -445,6 +453,9 @@ class McpServer:
         self.active = 0                  # calls in progress (a reload waits for them before it closes the server)
         self.retired = False             # taken out by a reload: no new calls
         self.idle = threading.Condition()
+        self.ttl_s = None                # the server's ttlMs for its tools/list (else settings' tools_refresh_s)
+        self.listed_at = 0.0             # the last tools/list
+        self.refreshing = threading.Lock()
 
     def start(self) -> bool:
         with self.lock:
@@ -474,20 +485,12 @@ class McpServer:
             self.info["protocol"] = t.protocol
             if not t.modern:
                 t.notify("notifications/initialized")
-            tools, cursor = [], None
-            for _ in range(100):                         # pages; a server that never stops paging is cut off
-                try:
-                    page = self._request(t, "tools/list", {"cursor": cursor} if cursor else {}, timeout)
-                except McpError as e:
-                    if t.modern and e.code == UNSUPPORTED_VERSION and not tools:
-                        return self._fall_back(t, e)
-                    if "code -32601" in str(e) and not tools:   # a server without tools (prompts/resources only)
-                        break
-                    raise
-                tools += [x for x in page.get("tools") or [] if isinstance(x, dict) and x.get("name")]
-                cursor = page.get("nextCursor")
-                if not cursor:
-                    break
+            try:
+                tools = self._list_tools(t, timeout)
+            except McpError as e:
+                if t.modern and e.code == UNSUPPORTED_VERSION:
+                    return self._fall_back(t, e)
+                raise
             self.tools, self.status = tools, "ready"
             names = ", ".join(x["name"] for x in tools[:8]) + (", ..." if len(tools) > 8 else "")
             print(f"[maya] MCP server {self.name!r}: {len(tools)} tool{'s' * (len(tools) != 1)}"
@@ -499,6 +502,57 @@ class McpServer:
             print(f"[maya] MCP server {self.name!r} did not start: {e}. Its tools are left out; the chat works "
                   "without them.", flush=True)
             return False
+
+    def _list_tools(self, t, timeout: float) -> list[dict]:
+        """tools/list, every page; the server's ttlMs (if it gives one) noted for the next refresh."""
+        tools, cursor, ttl = [], None, None
+        for _ in range(100):                             # pages; a server that never stops paging is cut off
+            try:
+                page = self._request(t, "tools/list", {"cursor": cursor} if cursor else {}, timeout)
+            except McpError as e:
+                if "code -32601" in str(e) and not tools:   # a server without tools (prompts/resources only)
+                    break
+                raise
+            tools += [x for x in page.get("tools") or [] if isinstance(x, dict) and x.get("name")]
+            if isinstance(page.get("ttlMs"), (int, float)) and not isinstance(page.get("ttlMs"), bool):
+                ttl = page["ttlMs"] / 1000
+            cursor = page.get("nextCursor")
+            if not cursor:
+                break
+        self.ttl_s, self.listed_at = (max(10.0, ttl) if ttl else None), time.monotonic()
+        return tools
+
+    def refresh_due(self) -> bool:
+        every = self.ttl_s or float(self.settings["tools_refresh_s"])
+        return self.status == "ready" and not self.retired and time.monotonic() - self.listed_at >= every
+
+    def refresh_tools(self, why: str = "") -> bool:
+        """tools/list again (every tools_refresh_s or the server's ttlMs; after an unknown-tool error): the list is
+        swapped in only when it changed (one line in the log then).  -> changed.  Errors are left to the next call."""
+        if not self.refreshing.acquire(blocking=False):  # (one at a time)
+            return False
+        try:
+            with self.lock:
+                t = self.transport
+            if t is None or not t.alive() or self.status != "ready":
+                return False
+            try:
+                tools = self._list_tools(t, float(self.settings["timeout_s"]))
+            except McpError as e:
+                self.listed_at = time.monotonic()        # (not again at once)
+                print(f"[maya] MCP server {self.name!r}: tools/list again failed ({e})", flush=True)
+                return False
+            if tools == self.tools:
+                return False
+            old = {x["name"] for x in self.tools}
+            new = {x["name"] for x in tools}
+            self.tools = tools
+            print(f"[maya] MCP server {self.name!r}: its tools changed{' (' + why + ')' if why else ''}: "
+                  f"{len(tools)} now" + (f", added {', '.join(sorted(new - old))}" if new - old else "") +
+                  (f", removed {', '.join(sorted(old - new))}" if old - new else ""), flush=True)
+            return True
+        finally:
+            self.refreshing.release()
 
     @staticmethod
     def _discover(t, timeout: float) -> dict | None:
@@ -552,6 +606,9 @@ class McpServer:
                 self.active -= 1
                 self.idle.notify_all()
 
+    def _refresh_soon(self, why: str) -> None:
+        threading.Thread(target=self.refresh_tools, args=(why,), daemon=True, name=f"mcp-list-{self.name}").start()
+
     def retire(self, grace: float) -> None:
         """A reload took it out: no new calls; the ones in progress get up to `grace` s to finish, then it is closed
         (a call still running then ends with an error: the server stopped).  Returns at once (a thread waits)."""
@@ -579,8 +636,22 @@ class McpServer:
                     raise McpError(f"the server could not be started again: {self.error}")
             t = self.transport
         try:
+            res = self._request(t, "tools/call", {"name": tool, "arguments": arguments}, timeout, cancel)
+            if res.get("isError") and "unknown tool" in result_text(res).lower():
+                self._refresh_soon("an unknown tool")
+            return res
+        except McpSessionExpired:
+            # (2025-06-18 over HTTP: the session expired - the call never ran, so it goes once more in a new one;
+            #  no other failed call is sent again)
+            print(f"[maya] MCP server {self.name!r} ended the session; a new one for this call", flush=True)
+            with self.lock:
+                if self.transport is t and not self._start():
+                    raise McpError(f"the server could not be started again: {self.error}") from None
+                t = self.transport
             return self._request(t, "tools/call", {"name": tool, "arguments": arguments}, timeout, cancel)
         except McpError as e:
+            if e.code == -32602 or "unknown tool" in str(e).lower():
+                self._refresh_soon("an unknown tool")    # (the model gets the error now; the next turn the new list)
             if t.modern and e.code == UNSUPPORTED_VERSION:   # (the server changed its mind: the old way, then again)
                 with self.lock:
                     self.legacy_only = True
@@ -670,6 +741,8 @@ class McpHub:
         self.threads: list[threading.Thread] = []
         self._routes: dict[str, tuple[McpServer, str]] = {}
         self.reload_lock = threading.Lock()
+        self._closed = threading.Event()
+        self._refresher = None
 
     def start(self, wait: bool = False):
         """Start every server on its own thread (npx may download a package first: that must not delay the chat)."""
@@ -677,8 +750,22 @@ class McpHub:
                         for s in self.servers.values()]
         for t in self.threads:
             t.start()
+        self._start_refresher()
         if wait:
             self.wait(None)
+
+    def _start_refresher(self):
+        """One thread: each ready server's tools/list again when due (tools_refresh_s, or its ttlMs)."""
+        if self._refresher is not None:
+            return
+
+        def loop():
+            while not self._closed.wait(1.0):
+                for s in list(self.servers.values()):
+                    if s.refresh_due():
+                        s._refresh_soon("")
+        self._refresher = threading.Thread(target=loop, daemon=True, name="mcp-refresh")
+        self._refresher.start()
 
     def reload(self, servers: dict[str, dict], settings: dict | None = None) -> dict:
         """POST /v1/mcp/reload, SIGHUP: the configuration read again.  A new server starts, a removed one is closed
@@ -709,6 +796,7 @@ class McpHub:
             for t in threads:
                 t.start()
             self.threads = threads
+            self._start_refresher()
             return out
 
     def wait(self, timeout: float | None) -> None:
@@ -721,10 +809,12 @@ class McpHub:
         """tool name the model sees -> (server, the tool's own name).  A server that stopped after it was ready keeps
         its tools here: a call starts it again."""
         out = {}
-        for s in list(self.servers.values()):
+        # by server name, then tool name: the same tools in the same order after a restart (the prompt cache keeps
+        # the prefix)
+        for s in sorted(list(self.servers.values()), key=lambda x: x.name):
             if s.status not in ("ready", "stopped"):
                 continue
-            for t in s.tools:
+            for t in sorted(s.tools, key=lambda x: str(x["name"])):
                 name = f"{_clean(s.name)}__{_clean(t['name'])}"[:64]
                 n = 2
                 while name in out:                       # two names that differ only in cleaned characters
@@ -741,7 +831,9 @@ class McpHub:
         for name, (s, tool) in self.routes().items():
             if name in exclude:
                 continue
-            t = next(x for x in s.tools if x["name"] == tool)
+            t = next((x for x in s.tools if x["name"] == tool), None)
+            if t is None:                                # (its list changed meanwhile)
+                continue
             schema = t.get("inputSchema") if isinstance(t.get("inputSchema"), dict) else {}
             out.append({"name": name, "description": str(t.get("description") or t.get("title") or ""),
                         "parameters": schema or {"type": "object", "properties": {}}})
@@ -800,6 +892,7 @@ class McpHub:
                                                            "max_image_bytes")}}
 
     def close(self):
+        self._closed.set()
         for s in self.servers.values():
             try:
                 s.close()
@@ -843,7 +936,7 @@ def settings_from(cfg: dict) -> dict:
     out = {}
     for key, value in (cfg.get("mcp") or {}).items():
         number = isinstance(value, (int, float)) and not isinstance(value, bool)
-        if key in ("timeout_s", "start_timeout_s"):
+        if key in ("timeout_s", "start_timeout_s", "tools_refresh_s"):
             if not number or value <= 0:
                 raise SystemExit(f"[maya] config mcp.{key}={value!r}: expected a number of seconds > 0")
             out[key] = float(value)
