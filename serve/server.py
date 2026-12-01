@@ -3553,6 +3553,9 @@ class Service:
         s = self._train_session(name)
         path = self._train_file(req.get("file"), ".state")
         with s["_lock"]:
+            # the weights change whatever the step says (another checkpoint at the same step, or a load that failed
+            # half way): the sampler is exported again next time
+            s["_sampler_step"] = None
             f = self._train_cmd(f"TRAIN_LOAD_STATE {name} {path}", "TRAIN_STATE_OK", timeout=600)
         s["step"] = int(f["step"])
         return {"path": str(path), "step": s["step"]}

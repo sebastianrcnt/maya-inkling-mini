@@ -100,6 +100,17 @@ class TrainApi(unittest.TestCase):
     def kinds(self):
         return [ln.split()[0] for ln in self.eng.lines]
 
+    def test_load_state_at_the_same_step_exports_the_sampler_again(self):
+        self.call("/v1/train/create", {"name": "qa", "rank": 8, "max_len": 64})
+        self.call("/v1/train/qa/forward_backward", {"data": [{"tokens": [1, 2, 3], "weights": [0, 1, 1]}]})
+        self.call("/v1/train/qa/optim_step", {"lr": 1e-3})
+        self.call("/v1/train/qa/save_state", {"file": "a"})
+        self.call("/v1/train/qa/sampler", {})
+        self.assertEqual(self.call("/v1/train/qa/load_state", {"file": "a"})[1]["step"], 1)   # (the same step)
+        n = len(self.eng.lines)
+        self.call("/v1/train/qa/sampler", {})
+        self.assertEqual(self.kinds()[n:], ["TRAIN_EXPORT", "LORA_UNLOAD", "LORA_LOAD"])
+
     def test_loop(self):
         st, js = self.call("/v1/train/create", {"name": "qa", "rank": 8, "max_len": 64, "init": "svd", "train_a": False})
         self.assertEqual(st, 200, js)
