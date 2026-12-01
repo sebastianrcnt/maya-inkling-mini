@@ -565,6 +565,12 @@ bool train_lend(size_t rows, size_t& lent, std::string& err) {
 }
 bool train_reclaim(std::string& err) {
     if (!g_train_lent) return true;
+    static int fail_n = getenv("IK2_TEST_RECLAIM_FAIL") ? std::atoi(getenv("IK2_TEST_RECLAIM_FAIL")) : 0;
+    if (fail_n > 0) {   // (tests: the next N reclaims fail as with the VRAM taken)
+        --fail_n;
+        err = "the K / V pages could not be mapped again (IK2_TEST_RECLAIM_FAIL)";
+        return false;
+    }
     for (auto& b : g_lend_bufs)
         for (size_t i = 0; i < b.h.size(); ++i) {
             if (b.mapped[i]) continue;
@@ -10858,8 +10864,10 @@ int main(int argc, char** argv) {
                 continue;
             }
 #ifdef IK2_VMM
-            if (g_lent) {
-                std::printf("ERR the engine has not reclaimed its KV cache\nDONE 0 0 0 0 cancel 0 0 0 0 0\n");
+            if (g_lent || g_train_lent) {   // (training: a pause that could not map the pages back - tried again
+                                             //  at every line; until then no request runs on missing K / V pages)
+                std::printf("ERR the engine has not reclaimed its KV cache%s\nDONE 0 0 0 0 cancel 0 0 0 0 0\n",
+                            g_train_lent ? " from training (VRAM still in use; try again shortly)" : "");
                 std::fflush(stdout);
                 continue;
             }

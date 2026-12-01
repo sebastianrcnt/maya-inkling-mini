@@ -608,7 +608,8 @@ bool train_command(Model& M, const std::string& cmd, std::istringstream& in) {
     if (cmd.rfind("TRAIN_", 0) != 0) {
         if (g_tres || g_tlent) {
             const std::string e = train_pause();
-            if (!e.empty()) std::fprintf(stderr, "NOTE maya-ik2: training paused, but %s\n", e.c_str());
+            // (requests are refused - ERR - while the pages are not mapped back; every line tries again)
+            if (!e.empty()) std::fprintf(stderr, "NOTE maya-ik2: training paused, but %s; requests wait for it\n", e.c_str());
         }
         return false;
     }
