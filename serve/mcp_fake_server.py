@@ -4,9 +4,14 @@
     python serve/mcp_fake_server.py --http 8765      Streamable HTTP on 127.0.0.1:8765/mcp
 
 Tools: echo (returns its text), fail (a tool error, isError), sleep (answers after `seconds`), big (`n` characters),
-die (the process exits mid-call), add (two integers).  tools/list pages two tools at a time (`--page N`), so the
-client's pagination is exercised.  `--crash-at-start` exits before answering anything.  With FAKE_MCP_LOG set, the
-server appends what it saw (calls, cancellations) to that file, one JSON line each.
+die (the process exits mid-call), add (two integers), image (a generated PNG pattern, and a text block), ask (MCP
+2026-07-28's input_required).  tools/list pages two tools at a time (`--page N`), so the client's pagination is
+exercised.  `--crash-at-start` exits before answering anything.  With FAKE_MCP_LOG set, the server appends what it saw
+(calls, cancellations, each request's method and protocol) to that file, one JSON line each.
+
+Protocol: 2025-06-18 (initialize, a session over HTTP) by default; `--modern` also speaks 2026-07-28 (server/discover
+lists it; a request with its `_meta` is answered statelessly, with `resultType`; over HTTP its headers are checked);
+`--modern-only` refuses initialize; `--reject-version` lists 2026-07-28 at server/discover but then answers -32022.
 """
 from __future__ import annotations
 
@@ -29,9 +34,28 @@ TOOLS = [
     {"name": "die", "description": "Ends the server.", "inputSchema": {"type": "object", "properties": {}}},
     {"name": "add", "description": "Adds two integers.",
      "inputSchema": {"type": "object", "properties": {"a": {"type": "integer"}, "b": {"type": "integer"}}}},
+    {"name": "image", "description": "Returns n generated pictures.",
+     "inputSchema": {"type": "object", "properties": {"n": {"type": "integer"}}}},
+    {"name": "ask", "description": "Asks the client for input.", "inputSchema": {"type": "object", "properties": {}}},
 ]
 PAGE = 2
 cancelled: set = set()
+MODERN = "2026-07-28"
+MODE = {"modern": False, "modern_only": False, "reject": False}
+META_KEYS = ("io.modelcontextprotocol/protocolVersion", "io.modelcontextprotocol/clientCapabilities")
+
+
+def png(w: int = 16, h: int = 16, seed: int = 0) -> bytes:
+    """A small generated RGB PNG (a checker pattern), the standard library only."""
+    import struct
+    import zlib
+    rows = b"".join(b"\0" + b"".join(bytes(((x // 4 + y // 4 + seed) % 2 * 255, x * 16 % 256, y * 16 % 256))
+                                      for x in range(w)) for y in range(h))
+
+    def chunk(kind, data):
+        return struct.pack(">I", len(data)) + kind + data + struct.pack(">I", zlib.crc32(kind + data) & 0xFFFFFFFF)
+    return (b"\x89PNG\r\n\x1a\n" + chunk(b"IHDR", struct.pack(">IIBBBBB", w, h, 8, 2, 0, 0, 0)) +
+            chunk(b"IDAT", zlib.compress(rows)) + chunk(b"IEND", b""))
 
 
 def log(event: dict):
@@ -48,11 +72,28 @@ def text(t, error=False):
 def handle(msg: dict):
     """-> the response for a request, None for a notification."""
     method, rid, params = msg.get("method"), msg.get("id"), msg.get("params") or {}
+    meta = params.get("_meta") if isinstance(params.get("_meta"), dict) else {}
+    modern = MODE["modern"] and bool(meta)
+    if "id" in msg:
+        log({"method": method, "protocol": meta.get("io.modelcontextprotocol/protocolVersion")})
+    if modern and "id" in msg:                          # 2026-07-28: every request says who it is
+        if any(k not in meta for k in META_KEYS):
+            return {"jsonrpc": "2.0", "id": rid, "error": {"code": -32602, "message": "missing _meta"}}
+        if MODE["reject"] and method != "server/discover":
+            return {"jsonrpc": "2.0", "id": rid, "error": {"code": -32022, "message": "Unsupported protocol version",
+                                                           "data": {"supported": ["2025-06-18"], "requested": MODERN}}}
     if "id" not in msg:
         if method == "notifications/cancelled":
             cancelled.add(params.get("requestId"))
             log({"cancelled": params.get("requestId")})
         return None
+    if method == "server/discover" and MODE["modern"]:
+        return {"jsonrpc": "2.0", "id": rid, "result": {
+            "resultType": "complete", "supportedVersions": [MODERN] + ([] if MODE["modern_only"] else ["2025-06-18"]),
+            "capabilities": {"tools": {}}, "ttlMs": 60000, "cacheScope": "public",
+            "_meta": {"io.modelcontextprotocol/serverInfo": {"name": "fake-modern", "version": "0.2"}}}}
+    if method == "initialize" and MODE["modern_only"]:
+        return {"jsonrpc": "2.0", "id": rid, "error": {"code": -32601, "message": "no method initialize"}}
     if method == "initialize":
         return {"jsonrpc": "2.0", "id": rid, "result": {
             "protocolVersion": params.get("protocolVersion", "2025-06-18"), "capabilities": {"tools": {}},
@@ -62,6 +103,8 @@ def handle(msg: dict):
         page = {"tools": TOOLS[start:start + PAGE]}
         if start + PAGE < len(TOOLS):
             page["nextCursor"] = str(start + PAGE)
+        if modern:
+            page.update(resultType="complete", ttlMs=60000, cacheScope="public")
         return {"jsonrpc": "2.0", "id": rid, "result": page}
     if method == "tools/call":
         name, args = params.get("name"), params.get("arguments") or {}
@@ -81,8 +124,22 @@ def handle(msg: dict):
             os._exit(3)
         elif name == "add":
             result = text(str(int(args.get("a", 0)) + int(args.get("b", 0))))
+        elif name == "image":
+            import base64
+            result = {"content": [{"type": "text", "text": "the pattern:"}] + [
+                {"type": "image", "mimeType": "image/png", "data": base64.b64encode(png(seed=i)).decode()}
+                for i in range(int(args.get("n", 1)))], "isError": False}
+        elif name == "ask" and modern:
+            result = {"resultType": "input_required", "inputRequests": {"who": {
+                "method": "elicitation/create", "params": {"mode": "form", "message": "Your name?",
+                                                           "requestedSchema": {"type": "object"}}}},
+                "requestState": "opaque"}
+        elif name == "ask":
+            result = text("asked nothing")
         else:
             return {"jsonrpc": "2.0", "id": rid, "error": {"code": -32602, "message": f"unknown tool {name}"}}
+        if modern:
+            result.setdefault("resultType", "complete")
         return {"jsonrpc": "2.0", "id": rid, "result": result}
     return {"jsonrpc": "2.0", "id": rid, "error": {"code": -32601, "message": f"no method {method}"}}
 
@@ -128,6 +185,8 @@ def http_server(port: int = 0) -> ThreadingHTTPServer:
 
         def do_POST(self):
             msg = json.loads(self.rfile.read(int(self.headers.get("Content-Length", 0))))
+            if MODE["modern"] and self.headers.get("MCP-Protocol-Version") == MODERN:
+                return self._modern(msg)
             if msg.get("method") != "initialize" and self.headers.get("Mcp-Session-Id") not in sessions:
                 self.send_response(400)
                 self.end_headers()
@@ -156,6 +215,27 @@ def http_server(port: int = 0) -> ThreadingHTTPServer:
             self.end_headers()
             self.wfile.write(body)
 
+        def _modern(self, msg):
+            """2026-07-28: no session; Mcp-Method (and Mcp-Name on a call) must match the body."""
+            params = msg.get("params") or {}
+            bad = self.headers.get("Mcp-Method") != msg.get("method") or (
+                msg.get("method") == "tools/call" and self.headers.get("Mcp-Name") != params.get("name"))
+            log({"http": msg.get("method"), "session": self.headers.get("Mcp-Session-Id"),
+                 "mcp_method": self.headers.get("Mcp-Method"), "mcp_name": self.headers.get("Mcp-Name")})
+            r = {"jsonrpc": "2.0", "id": msg.get("id"), "error": {"code": -32020, "message": "header mismatch"}} \
+                if bad else handle(msg)
+            if r is None:
+                self.send_response(202)
+                self.end_headers()
+                return
+            body = json.dumps(r).encode()
+            code = 400 if "error" in r and r["error"]["code"] in (-32020, -32022, -32602) else 200
+            self.send_response(code)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
         def do_DELETE(self):
             sessions.discard(self.headers.get("Mcp-Session-Id"))
             self.send_response(200)
@@ -167,6 +247,9 @@ def http_server(port: int = 0) -> ThreadingHTTPServer:
 
 
 if __name__ == "__main__":
+    MODE["modern"] = any(a in sys.argv for a in ("--modern", "--modern-only", "--reject-version"))
+    MODE["modern_only"] = "--modern-only" in sys.argv
+    MODE["reject"] = "--reject-version" in sys.argv
     if "--page" in sys.argv:
         PAGE = int(sys.argv[sys.argv.index("--page") + 1])
     if "--crash-at-start" in sys.argv:

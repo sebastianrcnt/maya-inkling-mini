@@ -229,6 +229,114 @@ class Config(unittest.TestCase):
             hub_from_config({}, os.path.join(tempfile.gettempdir(), "strata-no-such-mcp.json"))
 
 
+# ------------------------------------------------------------------------------------------------ 2026-07-28
+def http_fake(*args):
+    """The fake server over HTTP in its own process (its protocol mode is process-wide): (process, url)."""
+    import subprocess
+    p = subprocess.Popen([sys.executable, FAKE, "--http", "0", *args], stdout=subprocess.PIPE, text=True)
+    line = p.stdout.readline()
+    return p, line.split("listening on ", 1)[1].strip()
+
+
+class Modern(unittest.TestCase):
+    """MCP 2026-07-28 next to 2025-06-18 in one hub: server/discover picks the era per server; stateless requests with
+    `_meta`, Mcp-Method / Mcp-Name over HTTP, no session; -32022 falls back; input_required becomes a tool error."""
+
+    @classmethod
+    def setUpClass(cls):
+        cls.log = tempfile.NamedTemporaryFile(delete=False, suffix=".jsonl")
+        cls.log.close()
+        os.environ["FAKE_MCP_LOG"] = cls.log.name
+        cls.legacy_httpd = fake.http_server(0)
+        cls.proc, url = http_fake("--modern-only")
+        cls.hub = McpHub({"new": stdio("--modern-only"), "dual": stdio("--modern"), "old": stdio(),
+                          "reject": stdio("--reject-version"), "web_new": {"url": url},
+                          "web_old": {"url": f"http://127.0.0.1:{cls.legacy_httpd.server_address[1]}/mcp"}},
+                         {"timeout_s": 3})
+        cls.hub.start(wait=True)
+        cls.hub.routes()
+
+    @classmethod
+    def tearDownClass(cls):
+        cls.hub.close()
+        cls.proc.kill()
+        cls.proc.wait()
+        cls.proc.stdout.close()
+        cls.legacy_httpd.shutdown()
+        cls.legacy_httpd.server_close()
+        del os.environ["FAKE_MCP_LOG"]
+        os.unlink(cls.log.name)
+
+    def seen(self):
+        return [json.loads(line) for line in Path(self.log.name).read_text().splitlines()]
+
+    def test_each_server_in_its_era(self):
+        protocols = {n: (s.status, s.info.get("protocol")) for n, s in self.hub.servers.items()}
+        self.assertEqual(protocols, {"new": ("ready", "2026-07-28"), "dual": ("ready", "2026-07-28"),
+                                     "old": ("ready", "2025-06-18"), "reject": ("ready", "2025-06-18"),
+                                     "web_new": ("ready", "2026-07-28"), "web_old": ("ready", "2025-06-18")})
+        for n, s in self.hub.servers.items():
+            self.assertEqual(len(s.tools), len(fake.TOOLS), n)           # every page, either way
+        self.assertEqual(self.hub.servers["new"].info["name"], "fake-modern")
+        self.assertIsNone(self.hub.servers["web_new"].transport.session)
+        self.assertEqual(self.hub.servers["web_old"].transport.session, "s-1")
+
+    def test_calls_in_both_eras(self):
+        for n in ("new", "dual", "old", "reject", "web_new", "web_old"):
+            with self.subTest(server=n):
+                r = self.hub.call(f"{n}__echo", {"text": f"hi {n}"})
+                self.assertEqual((r["ok"], r["text"]), (True, f"hi {n}"))
+        seen = self.seen()
+        modern_calls = [e for e in seen if e.get("method") == "tools/call" and e.get("protocol") == "2026-07-28"]
+        self.assertGreaterEqual(len(modern_calls), 3)                    # new, dual, web_new: with _meta
+        self.assertFalse([e for e in seen if e.get("method") == "initialize" and e.get("protocol")])
+        http = [e for e in seen if "http" in e]
+        self.assertTrue(http and all(e["session"] is None and e["mcp_method"] == e["http"] for e in http), http)
+        self.assertIn({"http": "tools/call", "session": None, "mcp_method": "tools/call", "mcp_name": "echo"}, http)
+        self.assertFalse([e for e in http if e["http"] == "initialize"])
+
+    def test_input_required_becomes_a_tool_error(self):
+        for n in ("new", "web_new"):
+            r = self.hub.call(f"{n}__ask", {})
+            self.assertEqual((r["ok"], r["text"]), (False, "error: the tool asked for input Maya cannot provide"))
+        self.assertEqual(self.hub.call("old__ask", {})["text"], "asked nothing")
+
+    def test_cancel(self):
+        for n in ("new", "web_new"):
+            cancel = threading.Event()
+            threading.Timer(0.3, cancel.set).start()
+            t0 = time.monotonic()
+            with self.assertRaises(McpCancelled):
+                self.hub.call(f"{n}__sleep", {"seconds": 1.5}, cancel)
+            self.assertLess(time.monotonic() - t0, 1.2)
+        time.sleep(0.3)
+        self.assertTrue(any("cancelled" in e for e in self.seen()))      # stdio: notifications/cancelled
+        self.assertEqual(self.hub.call("web_new__add", {"a": 1, "b": 2})["text"], "3")
+
+
+class Images(unittest.TestCase):
+    """Pictures in a tool result: shown to the model up to the caps, named otherwise."""
+
+    def test_caps(self):
+        hub = McpHub({"fake": stdio("--modern")}, {"max_images": 1})
+        hub.start(wait=True)
+        try:
+            hub.routes()
+            r = hub.call("fake__image", {"n": 2})
+            self.assertEqual(len(r["images"]), 1)
+            self.assertTrue(r["images"][0].startswith("data:image/png;base64,iVBORw0KGgo"))
+            self.assertIn("[image 1 (image/png", r["text"])
+            self.assertIn("not shown to the model]", r["text"])           # the second: over the count
+            self.assertEqual(r["content"][0], {"type": "text", "text": r["text"]})
+            self.assertEqual(r["content"][1], {"type": "image", "source": r["images"][0]})
+            hub.settings["max_image_bytes"] = 100                       # over the size: today's placeholder
+            r = hub.call("fake__image", {"n": 1})
+            self.assertEqual((r["images"], r["content"]), ([], r["text"]))
+            self.assertIn("not shown to the model]", r["text"])
+        finally:
+            hub.close()
+
+
 # ------------------------------------------------------------------------------------------------ the tool loop
 class ToolLoop(unittest.TestCase):
     """The web app's chat (`"strata_mcp": true`): the model calls an MCP tool, the server runs it and the model
@@ -297,6 +405,40 @@ class ToolLoop(unittest.TestCase):
         self.assertIn("<function=fake__echo>\n<parameter=text>\nhello from the tool\n</parameter>", second)
         self.assertIn("<tool_response>\nhello from the tool\n</tool_response>", second)
         self.assertEqual(cs[-1]["usage"]["prompt_tokens"], len(self.engine.prompts[1]))
+
+    def test_image_reaches_the_model(self):
+        import contextlib
+
+        class Vision:
+            owed = False
+
+            def __init__(self, directory):
+                self.dir, self.sources = directory, []
+
+            def active(self):
+                return contextlib.nullcontext()
+
+            def encode(self, source):
+                self.sources.append(source)
+                path = self.dir / f"image-{len(self.sources)}.sve"
+                path.write_bytes(bytes([len(self.sources)]))
+                return path, 3
+
+        self.start(call_script("fake__image", n=1), "</think>\n\nA checker pattern.")
+        with tempfile.TemporaryDirectory() as d:
+            self.svc.vision = Vision(Path(d))
+            code, text = self.post({"strata_mcp": True})
+            self.assertEqual(code, 200, text)
+            mcp = [c["strata_mcp"] for c in self.chunks(text) if "strata_mcp" in c]
+            self.assertEqual(mcp[-1].get("images"), 1)
+            self.assertEqual(len(self.svc.vision.sources), 1)          # the vision path ran on the tool's picture
+            self.assertTrue(self.svc.vision.sources[0].startswith("data:image/png;base64,iVBORw0KGgo"))
+            second = self.engine.prompt_text(1)
+            response = second.split("<tool_response>", 1)[1].split("</tool_response>", 1)[0]
+            self.assertIn("the pattern:", response)
+            self.assertIn("attached below", response)
+            expanded = ByteTokenizer().decode(self.engine.prompts[1])
+            self.assertIn("<|vision_start|>" + "<|image_pad|>" * 3 + "<|vision_end|>", expanded)   # its 3 tokens
 
     def test_non_stream(self):
         self.start(call_script("fake__add", a=2, b=3), "</think>\n\n5.")

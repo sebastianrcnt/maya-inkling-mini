@@ -11,6 +11,11 @@ the model as OpenAI function tools named `<server>__<tool>` (two servers may bot
 back to the server that has it.  A server that does not start is left out with one log line; the chat works without
 it.  A server that stops later (a crash) is started again on its next call.
 
+Two protocol eras, chosen per server at its start: `server/discover` first - a server that lists 2026-07-28 is used
+the stateless way (no initialize, no session; every request carries its version, capabilities and client in `_meta`,
+HTTP POSTs name their method in headers); any other answer, an error or none, falls back to 2025-06-18's initialize and
+session, as before.  A 2026-07-28 server that later rejects the version (-32022) is started again the old way.
+
 Tool results reach the model as text: the MCP content blocks joined, capped at `max_result_chars` (a directory tree or
 a web page can be megabytes, far more than a context holds) with a note saying so.  A failed call - the tool's own
 error, a crash, a timeout - becomes a result that starts with "error:", so the model can react instead of the chat
@@ -32,11 +37,27 @@ import urllib.error
 import urllib.request
 
 PROTOCOL = "2025-06-18"               # the MCP revision Strata asks for; the server's answer is used as given
-DEFAULTS = {"timeout_s": 60.0, "max_result_chars": 20000, "max_rounds": 8, "start_timeout_s": 120.0}
+MODERN = "2026-07-28"                 # the stateless revision, used with a server whose server/discover lists it
+CLIENT_INFO = {"name": "maya", "title": "Maya", "version": "1"}
+UNSUPPORTED_VERSION = -32022          # (2026-07-28's UnsupportedProtocolVersionError)
+
+
+def modern_meta() -> dict:
+    """The `_meta` every 2026-07-28 request carries: no handshake, so each one says who asks and what it can do."""
+    return {"io.modelcontextprotocol/protocolVersion": MODERN, "io.modelcontextprotocol/clientCapabilities": {},
+            "io.modelcontextprotocol/clientInfo": {"name": CLIENT_INFO["name"], "version": CLIENT_INFO["version"]}}
+DEFAULTS = {"timeout_s": 60.0, "max_result_chars": 20000, "max_rounds": 8, "start_timeout_s": 120.0,
+            "max_images": 4, "max_image_bytes": 5_000_000}
+# the pictures a tool result may hand the model (the vision encoder's formats); others stay a placeholder
+IMAGE_TYPES = ("image/png", "image/jpeg", "image/webp", "image/gif")
 
 
 class McpError(RuntimeError):
-    """A server answered with an error, stopped, or could not be reached."""
+    """A server answered with an error, stopped, or could not be reached.  `code`: the JSON-RPC error's, if any."""
+
+    def __init__(self, message: str, code=None, data=None):
+        super().__init__(message)
+        self.code, self.data = code, data
 
 
 class McpTimeout(McpError):
@@ -54,6 +75,7 @@ class _Slot:
         self.done = threading.Event()
         self.msg = None
         self.error = None
+        self.resp = None                                 # (HTTP: the open response, closed to cancel)
 
 
 def _wait(slot: _Slot, timeout: float, cancel: threading.Event | None, what: str):
@@ -69,7 +91,7 @@ def _wait(slot: _Slot, timeout: float, cancel: threading.Event | None, what: str
     msg = slot.msg
     if "error" in msg:
         err = msg["error"] if isinstance(msg["error"], dict) else {"message": str(msg["error"])}
-        raise McpError(f"{err.get('message') or 'error'} (code {err.get('code')})")
+        raise McpError(f"{err.get('message') or 'error'} (code {err.get('code')})", err.get("code"), err.get("data"))
     return msg.get("result") or {}
 
 
@@ -87,6 +109,7 @@ class StdioTransport:
         self.next_id = 0
         self.stderr = collections.deque(maxlen=40)       # its last log lines, for the error message when it fails
         self.protocol = PROTOCOL
+        self.modern = False                              # 2026-07-28 (McpServer sets it after server/discover)
 
     def start(self):
         env = dict(os.environ)
@@ -251,6 +274,7 @@ class HttpTransport:
         self.headers = {str(k): str(v) for k, v in (cfg.get("headers") or {}).items()}
         self.session = None
         self.protocol = None                             # sent as MCP-Protocol-Version once negotiated
+        self.modern = False                              # 2026-07-28: no session; Mcp-Method / Mcp-Name headers
         self.next_id = 0
         self.lock = threading.Lock()
         self.broken = None
@@ -261,9 +285,26 @@ class HttpTransport:
     def alive(self) -> bool:
         return self.broken is None
 
-    def _headers(self) -> dict:
+    @staticmethod
+    def _header_value(v: str) -> str:
+        """2026-07-28's header values: plain printable ASCII as is, anything else as =?base64?...?="""
+        v = str(v)
+        if all(32 <= ord(ch) < 127 for ch in v) and not (v.startswith("=?base64?") and v.endswith("?=")):
+            return v
+        import base64
+        return "=?base64?" + base64.b64encode(v.encode("utf-8")).decode("ascii") + "?="
+
+    def _headers(self, msg: dict | None = None) -> dict:
         h = {"Content-Type": "application/json", "Accept": "application/json, text/event-stream",
              "User-Agent": "maya", **self.headers}
+        if self.modern:                                  # (no session; the method and the tool in headers)
+            h["MCP-Protocol-Version"] = MODERN
+            if msg and msg.get("method"):
+                h["Mcp-Method"] = self._header_value(msg["method"])
+                name = (msg.get("params") or {}).get("name")
+                if msg["method"] in ("tools/call", "prompts/get") and name is not None:
+                    h["Mcp-Name"] = self._header_value(name)
+            return h
         if self.session:
             h["Mcp-Session-Id"] = self.session
         if self.protocol:
@@ -273,9 +314,11 @@ class HttpTransport:
     def _post(self, msg: dict, rid, timeout: float, slot: _Slot | None):
         try:
             req = urllib.request.Request(self.url, data=json.dumps(msg, ensure_ascii=False).encode("utf-8"),
-                                         headers=self._headers(), method="POST")
+                                         headers=self._headers(msg), method="POST")
             with urllib.request.urlopen(req, timeout=timeout) as r:
-                if r.headers.get("Mcp-Session-Id"):
+                if slot is not None:
+                    slot.resp = r                        # (2026-07-28: a cancel closes it - the server's signal)
+                if r.headers.get("Mcp-Session-Id") and not self.modern:
                     self.session = r.headers["Mcp-Session-Id"]
                 if slot is None:                         # a notification: 202, nothing to read
                     return
@@ -297,6 +340,13 @@ class HttpTransport:
             try:
                 detail = e.read().decode("utf-8", "replace")[:300]
             except OSError:
+                pass
+            try:                                         # a JSON-RPC error in the body (2026-07-28's 400s, 404s)
+                body = json.loads(detail)
+                if isinstance(body, dict) and isinstance(body.get("error"), dict) and slot is not None:
+                    slot.msg = body
+                    return
+            except ValueError:
                 pass
             if e.code == 404 and self.session:           # the session expired: a restart starts a new one
                 self.broken = McpError("the server ended the session")
@@ -345,6 +395,14 @@ class HttpTransport:
         try:
             return _wait(slot, timeout, cancel, method)
         except (McpTimeout, McpCancelled) as e:
+            if self.modern:                              # 2026-07-28 over HTTP: closing the stream is the cancel
+                resp = getattr(slot, "resp", None)
+                if resp is not None:
+                    try:
+                        resp.close()
+                    except Exception:  # noqa: BLE001 - the reader thread may be using it; best effort
+                        pass
+                raise
             threading.Thread(target=self._quiet_notify, args=("notifications/cancelled",
                                                               {"requestId": rid, "reason": str(e)}), daemon=True).start()
             raise
@@ -383,6 +441,7 @@ class McpServer:
         self.transport = None
         self.lock = threading.Lock()
         self.last_start = 0.0
+        self.legacy_only = False         # set when a 2026-07-28 start was rejected (-32022): the old way from then on
 
     def start(self) -> bool:
         with self.lock:
@@ -397,18 +456,28 @@ class McpServer:
         timeout = float(self.settings["start_timeout_s"])
         try:
             t.start()
-            res = t.request("initialize", {"protocolVersion": PROTOCOL, "capabilities": {},
-                                           "clientInfo": {"name": "maya", "title": "Maya", "version": "1"}},
-                            timeout)
-            t.protocol = str(res.get("protocolVersion") or PROTOCOL)
-            self.info = {k: v for k, v in (res.get("serverInfo") or {}).items() if k in ("name", "title", "version")}
+            disc = None if self.legacy_only else self._discover(t, timeout)
+            if disc is not None:                         # 2026-07-28: stateless, nothing to set up
+                t.modern = True
+                t.protocol = MODERN
+                info = (disc.get("_meta") or {}).get("io.modelcontextprotocol/serverInfo") or {}
+            else:
+                res = t.request("initialize", {"protocolVersion": PROTOCOL, "capabilities": {},
+                                               "clientInfo": CLIENT_INFO}, timeout)
+                t.protocol = str(res.get("protocolVersion") or PROTOCOL)
+                info = res.get("serverInfo") or {}
+            self.info = {k: v for k, v in info.items() if k in ("name", "title", "version")} \
+                if isinstance(info, dict) else {}
             self.info["protocol"] = t.protocol
-            t.notify("notifications/initialized")
+            if not t.modern:
+                t.notify("notifications/initialized")
             tools, cursor = [], None
             for _ in range(100):                         # pages; a server that never stops paging is cut off
                 try:
-                    page = t.request("tools/list", {"cursor": cursor} if cursor else {}, timeout)
+                    page = self._request(t, "tools/list", {"cursor": cursor} if cursor else {}, timeout)
                 except McpError as e:
+                    if t.modern and e.code == UNSUPPORTED_VERSION and not tools:
+                        return self._fall_back(t, e)
                     if "code -32601" in str(e) and not tools:   # a server without tools (prompts/resources only)
                         break
                     raise
@@ -428,6 +497,46 @@ class McpServer:
                   "without them.", flush=True)
             return False
 
+    @staticmethod
+    def _discover(t, timeout: float) -> dict | None:
+        """server/discover: its result when the server speaks 2026-07-28, None otherwise (an error - a 2025 server's
+        unknown method, a rejected version, a 400 without a known error - or no answer: the old way then)."""
+        t.modern = True                                  # (HTTP: the probe carries the new headers)
+        try:
+            # (a server that does not answer it at all is waited for a while, then started the old way)
+            res = t.request("server/discover", {"_meta": modern_meta()}, min(timeout, 30.0))
+        except McpTimeout:
+            return None
+        except McpError:
+            if not t.alive():                            # (it stopped: the old way would not start it either)
+                raise
+            return None
+        finally:
+            t.modern = False
+        versions = res.get("supportedVersions") if isinstance(res, dict) else None
+        return res if isinstance(versions, list) and MODERN in versions else None
+
+    @staticmethod
+    def _request(t, method: str, params: dict, timeout: float, cancel=None) -> dict:
+        """A request in the server's era: 2026-07-28's `_meta` on each one and its `resultType` checked."""
+        if not t.modern:
+            return t.request(method, params, timeout, cancel)
+        res = t.request(method, {**params, "_meta": modern_meta()}, timeout, cancel)
+        kind = res.get("resultType", "complete") if isinstance(res, dict) else "complete"
+        if kind == "complete":
+            return res
+        if kind == "input_required" and method == "tools/call":   # (MRTR: Maya offers no client features)
+            return {"isError": True, "content": [{"type": "text",
+                                                  "text": "the tool asked for input Maya cannot provide"}]}
+        raise McpError(f"{method}: an answer of an unknown kind ({kind!r})")
+
+    def _fall_back(self, t, e: McpError) -> bool:
+        """A 2026-07-28 server that rejected the version after all: started again the 2025-06-18 way."""
+        print(f"[maya] MCP server {self.name!r} rejected protocol {MODERN} ({e}); using {PROTOCOL}", flush=True)
+        t.close()
+        self.legacy_only = True
+        return self._start()
+
     def call(self, tool: str, arguments: dict, timeout: float, cancel=None) -> dict:
         with self.lock:
             if self.transport is None or not self.transport.alive():
@@ -440,8 +549,15 @@ class McpServer:
                     raise McpError(f"the server could not be started again: {self.error}")
             t = self.transport
         try:
-            return t.request("tools/call", {"name": tool, "arguments": arguments}, timeout, cancel)
+            return self._request(t, "tools/call", {"name": tool, "arguments": arguments}, timeout, cancel)
         except McpError as e:
+            if t.modern and e.code == UNSUPPORTED_VERSION:   # (the server changed its mind: the old way, then again)
+                with self.lock:
+                    self.legacy_only = True
+                    if not self._start():
+                        raise McpError(f"the server could not be started again: {self.error}") from None
+                    t = self.transport
+                return self._request(t, "tools/call", {"name": tool, "arguments": arguments}, timeout, cancel)
             if not t.alive():
                 self.status, self.error = "stopped", str(e)
             raise
@@ -455,13 +571,44 @@ class McpServer:
 
 
 # ------------------------------------------------------------------------------------------------ the hub
-def result_text(result: dict) -> str:
-    """An MCP tool result as the text the model reads: the text blocks as they are, other blocks named."""
+def _image_of(block: dict) -> tuple[str, str] | None:
+    """(mime type, base64) of an image block or an embedded image resource; None for anything else."""
+    if block.get("type") == "image":
+        mime, data = str(block.get("mimeType") or ""), block.get("data")
+    elif block.get("type") == "resource":
+        res = block.get("resource") or {}
+        mime, data = str(res.get("mimeType") or ""), res.get("blob")
+    else:
+        return None
+    return (mime.lower(), data) if isinstance(data, str) and data and mime.lower().startswith("image/") else None
+
+
+def result_images(result: dict, max_images: int, max_bytes: int) -> list[str]:
+    """The pictures of a tool result the model is shown (data: URLs, in order): the vision encoder's formats, at most
+    `max_images` of them and none over `max_bytes`; result_text names the rest."""
+    out = []
+    for block in result.get("content") or []:
+        img = _image_of(block) if isinstance(block, dict) else None
+        if img and len(out) < max_images and img[0] in IMAGE_TYPES and len(img[1]) * 3 // 4 <= max_bytes:
+            out.append(f"data:{img[0]};base64,{img[1]}")
+    return out
+
+
+def result_text(result: dict, shown: int = 0) -> str:
+    """An MCP tool result as the text the model reads: the text blocks as they are, other blocks named.  `shown`: the
+    first that many images (result_images's) reach the model as pictures, named as such here."""
     parts = []
+    n_img = 0
     for block in result.get("content") or []:
         if not isinstance(block, dict):
             continue
         kind = block.get("type")
+        img = _image_of(block)
+        if img and img[0] in IMAGE_TYPES and n_img < shown:
+            n_img += 1
+            size = len(img[1]) * 3 // 4
+            parts.append(f"[image {n_img} ({img[0]}, {size:,} bytes): attached below]")
+            continue
         if kind == "text":
             parts.append(str(block.get("text", "")))
         elif kind == "resource":
@@ -543,8 +690,10 @@ class McpHub:
 
     def call(self, name: str, arguments: dict, cancel: threading.Event | None = None) -> dict:
         """Run one tool -> {"ok", "text" (what the model reads, capped), "chars" (its full length), "truncated",
-        "ms", "server", "tool"}.  Errors become text starting with "error:"; only McpCancelled is raised."""
+        "ms", "server", "tool", "images" (data: URLs the model is shown), "content" (the tool message's content: the
+        text, or text and image items)}.  Errors become text starting with "error:"; only McpCancelled is raised."""
         t0 = time.monotonic()
+        images: list[str] = []
         server, tool = self._routes.get(name) or self.routes().get(name, (None, name))
         out = {"server": server.name if server else None, "tool": tool}
         if server is None:
@@ -553,7 +702,8 @@ class McpHub:
             try:
                 res = server.call(tool, arguments if isinstance(arguments, dict) else {},
                                   float(self.settings["timeout_s"]), cancel)
-                text, ok = result_text(res), not res.get("isError")
+                images = result_images(res, int(self.settings["max_images"]), int(self.settings["max_image_bytes"]))
+                text, ok = result_text(res, len(images)), not res.get("isError")
                 if not ok:
                     text = "error: " + (text or "the tool reported an error")
             except McpCancelled:
@@ -566,7 +716,11 @@ class McpHub:
             text = text[:cap] + (f"\n\n[... truncated: the tool returned {full:,} characters; only the first "
                                  f"{cap:,} are shown]")
         out.update(ok=ok, text=text, chars=full, truncated=cap > 0 and full > cap,
-                   ms=int((time.monotonic() - t0) * 1000))
+                   ms=int((time.monotonic() - t0) * 1000), images=images)
+        # what the tool message holds for the model: the text, or the text then the pictures (the chat template's
+        # image items - the same path as an API request's tool-result images)
+        out["content"] = [{"type": "text", "text": text}, *({"type": "image", "source": u} for u in images)] \
+            if images else text
         return out
 
     def status(self) -> dict:
@@ -580,7 +734,8 @@ class McpHub:
                             "tools": [{"name": names.get(t["name"], t["name"]), "tool": t["name"],
                                        "description": str(t.get("description") or "")[:300]} for t in s.tools]})
         return {"servers": servers, "tools": len(routes),
-                "settings": {k: self.settings[k] for k in ("timeout_s", "max_result_chars", "max_rounds")}}
+                "settings": {k: self.settings[k] for k in ("timeout_s", "max_result_chars", "max_rounds", "max_images",
+                                                           "max_image_bytes")}}
 
     def close(self):
         for s in self.servers.values():
@@ -621,7 +776,8 @@ def servers_from(block, where: str) -> dict[str, dict]:
 
 
 def settings_from(cfg: dict) -> dict:
-    """The run config's optional `"mcp"` block: timeout_s, max_result_chars, max_rounds, start_timeout_s."""
+    """The run config's optional `"mcp"` block: timeout_s, max_result_chars, max_rounds, start_timeout_s, max_images
+    (pictures a tool result shows the model, 4), max_image_bytes (each, 5 MB)."""
     out = {}
     for key, value in (cfg.get("mcp") or {}).items():
         number = isinstance(value, (int, float)) and not isinstance(value, bool)
@@ -629,6 +785,10 @@ def settings_from(cfg: dict) -> dict:
             if not number or value <= 0:
                 raise SystemExit(f"[maya] config mcp.{key}={value!r}: expected a number of seconds > 0")
             out[key] = float(value)
+        elif key == "max_images" or key == "max_image_bytes":
+            if not number or value != int(value) or value < 0:
+                raise SystemExit(f"[maya] config mcp.{key}={value!r}: expected an integer >= 0")
+            out[key] = int(value)
         elif key in ("max_result_chars", "max_rounds"):
             if not number or value != int(value) or value < 1:
                 raise SystemExit(f"[maya] config mcp.{key}={value!r}: expected a positive integer")
