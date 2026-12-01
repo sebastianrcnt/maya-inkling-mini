@@ -3,13 +3,18 @@
 //     machine runs (AVX-512, AVX2, scalar) - bit for bit, on random NVFP4 and Q8_0 experts at Mini's sizes;
 //   * ik2_exact.h's exp / tanh / swiglu / FP16 rounding: the GPU's bits against the host's over a sweep;
 //   * the GPU fetch: off_fetch_plan + off_fetch_copy fill staging with the host bytes, reuse a staged expert, and
-//     never evict a slot the visit uses.
+//     never evict a slot the visit uses;
+//   * the SSD tier's fetch: a table of the experts' addresses whose null entries are "on disk", the visit's disk
+//     misses posted to a host thread standing in for the reader and fetched from the slots it answers with - the same
+//     bytes in staging as the pinned tier's; the lookahead's picks (off_ahead) against the host's.
 #include "ik2_exact.h"
 #include "ik2_lane.hpp"
 #include "ik2_off.cuh"
 
+#include <cuda_fp16.h>
 #include <cuda_runtime.h>
 
+#include <algorithm>
 #include <atomic>
 #include <chrono>
 #include <cmath>
@@ -266,6 +271,150 @@ static void test_fetch() {
     cudaFree(cnt), cudaFree(blob), cudaFree(top), cudaFree(tier);
 }
 
+static void test_fetch_disk() {
+    namespace ssd = ik2::ssd;
+    const int E = 32, K = 8, NST = 12;
+    const size_t sb = 4096;
+    std::vector<uint8_t> host((size_t) E * sb);
+    for (size_t i = 0; i < host.size(); ++i) host[i] = (uint8_t) (i * 197 + (i >> 12) * 11 + 3);
+    // the pinned tier: the even experts; the odd ones "on disk" - the reader's answers come from another buffer
+    uint8_t *hp = nullptr, *rd = nullptr;
+    CK(cudaHostAlloc(&hp, host.size(), cudaHostAllocMapped));
+    CK(cudaHostAlloc(&rd, host.size(), cudaHostAllocMapped));
+    std::memcpy(hp, host.data(), host.size());
+    std::memset(rd, 0, host.size());
+    uint8_t *hdev = nullptr, *rdev = nullptr;
+    CK(cudaHostGetDevicePointer((void**) &hdev, hp, 0));
+    CK(cudaHostGetDevicePointer((void**) &rdev, rd, 0));
+    std::vector<const uint8_t*> tab(E, nullptr);
+    for (int e = 0; e < E; e += 2) tab[(size_t) e] = hdev + (size_t) e * sb;
+    const uint8_t** tabd = nullptr;
+    CK(cudaMalloc(&tabd, E * sizeof(void*)));
+    CK(cudaMemcpy(tabd, tab.data(), E * sizeof(void*), cudaMemcpyHostToDevice));
+    // the mailboxes in mapped host memory
+    ssd::SsdJob* job = nullptr;
+    ssd::SsdDone* done = nullptr;
+    ssd::SsdAhead* ahead = nullptr;
+    CK(cudaHostAlloc(&job, sizeof *job, cudaHostAllocMapped));
+    CK(cudaHostAlloc(&done, sizeof *done, cudaHostAllocMapped));
+    CK(cudaHostAlloc(&ahead, sizeof *ahead, cudaHostAllocMapped));
+    std::memset(job, 0, sizeof *job), std::memset(done, 0, sizeof *done), std::memset(ahead, 0, sizeof *ahead);
+    ssd::SsdBox box;
+    CK(cudaHostGetDevicePointer((void**) &box.job, job, 0));
+    CK(cudaHostGetDevicePointer((void**) &box.done, done, 0));
+    CK(cudaHostGetDevicePointer((void**) &box.ahead, ahead, 0));
+    // the reader: each job's experts "read" (copied into rd) and answered; anything it is asked for not on disk counted
+    std::atomic<bool> quit{false};
+    std::atomic<int> jobs{0}, wrong{0}, asked{0};
+    std::thread rdr([&] {
+        uint32_t last = 0;
+        while (!quit.load()) {
+            const uint32_t q = *(volatile uint32_t*) &job->seq;
+            if (q == last) {
+                std::this_thread::yield();
+                continue;
+            }
+            std::atomic_thread_fence(std::memory_order_acquire);
+            const int n = *(volatile int*) &job->n;
+            for (int i = 0; i < n && i < ssd::kBoxMax; ++i) {
+                const int e = *(volatile int*) &job->e[i];
+                wrong += (e & 1) == 0 || *(volatile int*) &job->layer != 5;
+                std::memcpy(rd + (size_t) e * sb, host.data() + (size_t) e * sb, sb);
+                done->src[i] = rdev + (size_t) e * sb;
+                ++asked;
+            }
+            done->err = 0;
+            std::atomic_thread_fence(std::memory_order_seq_cst);
+            *(volatile uint32_t*) &done->seq = q;
+            last = q;
+            ++jobs;
+        }
+    });
+    k::OffStage st;
+    st.sb = sb, st.n = NST;
+    CK(cudaMalloc(&st.data, NST * sb));
+    CK(cudaMalloc(&st.tag, NST * 4));
+    CK(cudaMalloc(&st.used, NST * 4));
+    CK(cudaMalloc(&st.hand, 4));
+    CK(cudaMemset(st.tag, 0xff, NST * 4));
+    CK(cudaMemset(st.used, 0, NST * 4));
+    CK(cudaMemset(st.hand, 0, 4));
+    k::OffFetch* fl;
+    k::OffCount* cnt;
+    const uint8_t** blob;
+    int* top;
+    CK(cudaMalloc(&fl, sizeof(k::OffFetch)));
+    CK(cudaMalloc(&cnt, sizeof(k::OffCount)));
+    CK(cudaMemset(cnt, 0, sizeof(k::OffCount)));
+    CK(cudaMalloc(&blob, K * sizeof(void*)));
+    CK(cudaMalloc(&top, K * 4));
+    int bad = 0;
+    for (int v = 0; v < 6; ++v) {
+        int t[K];
+        std::vector<const uint8_t*> b(K, nullptr);
+        for (int i = 0; i < K; ++i) t[i] = (v * 3 + i) % E;
+        CK(cudaMemcpy(top, t, K * 4, cudaMemcpyHostToDevice));
+        CK(cudaMemcpy(blob, b.data(), K * sizeof(void*), cudaMemcpyHostToDevice));
+        k::off_fetch_plan(blob, top, K, 5 * E, (const uint8_t*) tabd, 0, st, fl, cnt, nullptr, nullptr, box, 5, sb);
+        k::off_fetch_copy(fl, sb, 8, nullptr);
+        CK(cudaDeviceSynchronize());
+        CK(cudaMemcpy(b.data(), blob, K * sizeof(void*), cudaMemcpyDeviceToHost));
+        std::vector<uint8_t> got(sb);
+        for (int i = 0; i < K; ++i) {
+            CK(cudaMemcpy(got.data(), b[i], sb, cudaMemcpyDeviceToHost));
+            bad += std::memcmp(got.data(), host.data() + (size_t) t[i] * sb, sb) != 0;
+        }
+    }
+    k::OffCount c{};
+    CK(cudaMemcpy(&c, cnt, sizeof c, cudaMemcpyDeviceToHost));
+    check(bad == 0, "SSD fetch: staging holds each pick's bytes, the disk ones' through the reader");
+    check(wrong.load() == 0 && jobs.load() > 0 && (unsigned long long) asked.load() == c.disk && c.disk_err == 0,
+          "SSD fetch: only disk experts (of the visit's layer) asked for, each counted");
+    check(c.picks == 48 && c.stage + c.fetched == 48 && c.disk > 0 && c.disk < c.fetched, "SSD fetch: the counters");
+    // the lookahead: a router whose logits are far apart, its top 6 against the host's
+    {
+        const int C = 64, n = 6;
+        std::mt19937 g(9);
+        std::vector<__half> w((size_t) E * C);
+        std::vector<float> xs(C, 0.0f), pb(E), lg(E);
+        std::vector<int> perm(E);
+        for (int e = 0; e < E; ++e) perm[(size_t) e] = e;
+        std::shuffle(perm.begin(), perm.end(), g);
+        for (int i = 0; i < C; ++i) xs[(size_t) i] = (i % 2) ? 0.5f : 0.25f;
+        for (int e = 0; e < E; ++e) {
+            const float a = -0.25f + 0.015625f * (float) perm[(size_t) e];   // (e's dot a * 24: -6 .. 5.6, well apart)
+            for (int i = 0; i < C; ++i) w[(size_t) e * C + i] = __float2half(a);
+            pb[(size_t) e] = (perm[(size_t) e] % 2) ? 0.0f : -1.0f;   // (the bias counts: the even ranks fall behind)
+            float acc = 0.0f;
+            for (int i = 0; i < C; ++i) acc += __half2float(w[(size_t) e * C + i]) * xs[(size_t) i];
+            lg[(size_t) e] = 1.0f / (1.0f + std::exp(-acc)) + pb[(size_t) e];
+        }
+        std::vector<int> want(E);
+        for (int e = 0; e < E; ++e) want[(size_t) e] = e;
+        std::stable_sort(want.begin(), want.end(), [&](int a, int b) { return lg[(size_t) a] > lg[(size_t) b]; });
+        uint16_t* wd;
+        float *pbd, *xd;
+        CK(cudaMalloc(&wd, w.size() * 2));
+        CK(cudaMalloc(&pbd, E * 4));
+        CK(cudaMalloc(&xd, C * 4));
+        CK(cudaMemcpy(wd, w.data(), w.size() * 2, cudaMemcpyHostToDevice));
+        CK(cudaMemcpy(pbd, pb.data(), E * 4, cudaMemcpyHostToDevice));
+        CK(cudaMemcpy(xd, xs.data(), C * 4, cudaMemcpyHostToDevice));
+        const uint32_t s0 = ahead->seq;
+        k::off_ahead(wd, pbd, E, xd, C, n, 7, box, nullptr);
+        CK(cudaDeviceSynchronize());
+        int ok = ahead->seq == s0 + 1 && ahead->n == n && ahead->layer == 7;
+        for (int i = 0; i < n; ++i) ok &= ahead->e[i] == want[(size_t) i];
+        check(ok, "SSD lookahead: the router's top picks, in order");
+        cudaFree(wd), cudaFree(pbd), cudaFree(xd);
+    }
+    quit = true;
+    rdr.join();
+    cudaFreeHost(hp), cudaFreeHost(rd), cudaFreeHost(job), cudaFreeHost(done), cudaFreeHost(ahead), cudaFree(tabd);
+    cudaFree(st.data), cudaFree(st.tag), cudaFree(st.used), cudaFree(st.hand), cudaFree(fl), cudaFree(cnt);
+    cudaFree(blob), cudaFree(top);
+}
+
 // `ik2_off_test bench [threads ...]`: the figures the offload path's ceiling rests on (no checks) - the CPU lane's rows
 // per thread on rows in cache (compute) and streamed from memory (a 2 GiB buffer, every thread on its own experts),
 // NVFP4 and Q8_0; the bus: cudaMemcpy from pinned memory and off_fetch_copy from mapped memory at a few grid sizes.
@@ -378,6 +527,7 @@ int main(int argc, char** argv) {
     test_experts(x::kQ8_0, 2304, 1152, 8, 2);
     test_experts(x::kNVFP4, 256, 128, 3, 3);
     test_fetch();
+    test_fetch_disk();
     std::printf("ik2_off_test: %d ok, %d FAIL\n", g_ok, g_fail);
     return g_fail ? 1 : 0;
 }
