@@ -553,6 +553,151 @@ class ToolLoop(unittest.TestCase):
         self.svc.api_key = ""
 
 
+class Reload(unittest.TestCase):
+    """POST /v1/mcp/reload (and SIGHUP): the config read again; servers added, removed, restarted, left alone."""
+
+    def setUp(self):
+        self.dir = tempfile.TemporaryDirectory()
+        self.cfg = Path(self.dir.name) / "run.json"
+        self.httpd = self.svc = None
+
+    def tearDown(self):
+        if self.httpd:
+            self.httpd.shutdown()
+            self.httpd.server_close()
+        hub = self.svc and (self.svc.mcp or self.svc.mcp_hub)
+        if hub:
+            hub.close()
+        self.dir.cleanup()
+
+    def write(self, servers, **mcp):
+        self.cfg.write_text(json.dumps({"mcp_servers": servers, **({"mcp": mcp} if mcp else {})}), encoding="utf-8")
+
+    def start(self, servers, **mcp):
+        self.write(servers, **mcp)
+        tok = ByteTokenizer()
+        self.engine = ScriptedEngine(tok, ["</think>\n\nhi"])
+        self.svc = Service(self.engine, tok, ChatTemplate(ROOT / "serve/chat_template.jinja"))
+        self.svc.config_path = str(self.cfg)
+        self.svc.mcp = hub_from_config(json.loads(self.cfg.read_text()))
+        self.svc.mcp.start(wait=True)
+        self.httpd = serve(self.svc, port=0)
+        self.base = f"http://127.0.0.1:{self.httpd.server_address[1]}"
+
+    def reload(self, headers=None):
+        req = urllib.request.Request(self.base + "/v1/mcp/reload", data=b"", method="POST", headers=headers or {})
+        try:
+            with urllib.request.urlopen(req, timeout=30) as r:
+                return r.status, json.loads(r.read())
+        except urllib.error.HTTPError as e:
+            with e:
+                return e.code, json.loads(e.read())
+
+    def test_diff(self):
+        self.start({"keep": stdio(), "change": stdio(), "drop": stdio()})
+        hub = self.svc.mcp
+        keep, change, drop = (hub.servers[n] for n in ("keep", "change", "drop"))
+        keep_pid = keep.transport.proc.pid
+        self.write({"keep": stdio(), "change": stdio("--page", "4"), "new": stdio()}, max_rounds=3)
+        code, out = self.reload()
+        self.assertEqual(code, 200)
+        self.assertEqual(out["reload"], {"added": ["new"], "removed": ["drop"], "restarted": ["change"],
+                                         "unchanged": ["keep"]})
+        self.assertIs(self.svc.mcp, hub)                              # the same hub, the engine untouched
+        self.assertIs(hub.servers["keep"], keep)
+        self.assertEqual(hub.servers["keep"].transport.proc.pid, keep_pid)
+        self.assertIsNot(hub.servers["change"], change)
+        self.assertNotIn("drop", hub.servers)
+        hub.wait(20)
+        self.assertEqual({s["name"]: s["status"] for s in self.svc.mcp.status()["servers"]},
+                         {"keep": "ready", "change": "ready", "new": "ready"})
+        self.assertEqual(hub.settings["max_rounds"], 3)
+        for _ in range(100):                                          # the removed one closes (nothing in progress)
+            if drop.transport.proc.poll() is not None:
+                break
+            time.sleep(0.05)
+        self.assertIsNotNone(drop.transport.proc.poll())
+        self.assertIsNotNone(change.transport.proc.poll())
+        self.assertEqual(hub.call("new__echo", {"text": "hi"})["text"], "hi")
+        self.assertTrue(hub.call("drop__echo", {"text": "hi"})["text"].startswith("error: there is no tool"))
+        self.assertEqual(self.engine.prompts, [])
+
+    def test_a_call_in_progress_finishes(self):
+        self.start({"slow": stdio()}, timeout_s=10)
+        hub, res = self.svc.mcp, {}
+        hub.routes()
+        t = threading.Thread(target=lambda: res.update(hub.call("slow__sleep", {"seconds": 1})))
+        t.start()
+        time.sleep(0.3)
+        self.write({})
+        code, out = self.reload()
+        self.assertEqual((code, out["reload"]["removed"], out["servers"]), (200, ["slow"], []))
+        self.assertIsNone(self.svc.mcp)                               # none left: the chat has no MCP tools
+        t.join(10)
+        self.assertTrue(res["ok"], res)
+        self.write({"back": stdio()})                                 # and a later reload adds to the kept hub
+        code, out = self.reload()
+        self.assertEqual(out["reload"]["added"], ["back"])
+        self.assertIsNotNone(self.svc.mcp)
+
+    def test_past_the_grace_a_call_ends_with_an_error(self):
+        self.start({"slow": stdio()}, timeout_s=10)
+        hub, res = self.svc.mcp, {}
+        hub.routes()
+        t = threading.Thread(target=lambda: res.update(hub.call("slow__sleep", {"seconds": 5})))
+        t.start()
+        time.sleep(0.3)
+        self.write({}, timeout_s=0.3)                                 # grace: the new timeout_s
+        t0 = time.monotonic()
+        self.assertEqual(self.reload()[0], 200)
+        t.join(10)
+        self.assertLess(time.monotonic() - t0, 4)
+        self.assertFalse(res["ok"])
+        self.assertIn("stopped", res["text"])
+
+    def test_bad_config_and_auth(self):
+        self.start({"keep": stdio()})
+        keep = self.svc.mcp.servers["keep"]
+        self.cfg.write_text(json.dumps({"mcp_servers": {"x": {"args": []}}}), encoding="utf-8")
+        code, out = self.reload()
+        self.assertEqual(code, 400)
+        self.assertIn("needs \"command\"", out["error"]["message"])
+        self.assertIs(self.svc.mcp.servers["keep"], keep)             # left as it was
+        self.cfg.write_text("{", encoding="utf-8")
+        self.assertEqual(self.reload()[0], 400)
+        self.svc.api_key = "k"
+        self.assertEqual(self.reload()[0], 401)
+        self.write({"keep": stdio()})
+        code, out = self.reload({"Authorization": "Bearer k"})
+        self.assertEqual((code, out["reload"]["unchanged"]), (200, ["keep"]))
+
+    def test_sighup(self):
+        import signal
+        from serve import server as S
+        if not hasattr(signal, "SIGHUP"):
+            self.skipTest("no SIGHUP here")
+        self.start({"keep": stdio()})
+        old = {sig: signal.getsignal(sig) for sig in (signal.SIGHUP, signal.SIGTERM, signal.SIGINT)}
+        stop = threading.Event()
+        os.environ["MAYA_SIGHUP"] = "reload"
+        try:
+            S._SIGHUP_RELOAD[0], S._STARTING[0] = self.svc.reload_mcp, False
+            S.stop_signals(stop)
+            self.write({"keep": stdio(), "new": stdio()})
+            os.kill(os.getpid(), signal.SIGHUP)
+            for _ in range(100):
+                if "new" in self.svc.mcp.servers:
+                    break
+                time.sleep(0.05)
+            self.assertIn("new", self.svc.mcp.servers)
+            self.assertFalse(stop.is_set())                           # it reloaded; it did not stop
+        finally:
+            del os.environ["MAYA_SIGHUP"]
+            S._SIGHUP_RELOAD[0], S._STARTING[0] = None, True
+            for sig, h in old.items():
+                signal.signal(sig, h)
+
+
 class NoServers(unittest.TestCase):
     def test_opt_in_without_servers_is_a_plain_chat(self):
         tok = ByteTokenizer()

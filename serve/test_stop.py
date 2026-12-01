@@ -296,7 +296,9 @@ class ServerStops(unittest.TestCase):
 
     @unittest.skipIf(WIN, "POSIX signals")
     def test_sighup(self):
-        p = self.start(stdin=subprocess.DEVNULL)
+        # (MAYA_SIGHUP=stop: as from a terminal - without a controlling terminal, as in CI, SIGHUP reloads the MCP
+        # servers instead)
+        p = self.start(stdin=subprocess.DEVNULL, env={**os.environ, "MAYA_SIGHUP": "stop"})
         p.p.send_signal(signal.SIGHUP)
         self.ended(p, "SIGHUP")
 

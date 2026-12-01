@@ -442,6 +442,9 @@ class McpServer:
         self.lock = threading.Lock()
         self.last_start = 0.0
         self.legacy_only = False         # set when a 2026-07-28 start was rejected (-32022): the old way from then on
+        self.active = 0                  # calls in progress (a reload waits for them before it closes the server)
+        self.retired = False             # taken out by a reload: no new calls
+        self.idle = threading.Condition()
 
     def start(self) -> bool:
         with self.lock:
@@ -538,6 +541,33 @@ class McpServer:
         return self._start()
 
     def call(self, tool: str, arguments: dict, timeout: float, cancel=None) -> dict:
+        with self.idle:
+            if self.retired:
+                raise McpError("the server was removed from the configuration")
+            self.active += 1
+        try:
+            return self._call(tool, arguments, timeout, cancel)
+        finally:
+            with self.idle:
+                self.active -= 1
+                self.idle.notify_all()
+
+    def retire(self, grace: float) -> None:
+        """A reload took it out: no new calls; the ones in progress get up to `grace` s to finish, then it is closed
+        (a call still running then ends with an error: the server stopped).  Returns at once (a thread waits)."""
+        with self.idle:
+            self.retired = True
+
+        def wait_then_close():
+            end = time.monotonic() + grace
+            with self.idle:
+                while self.active and time.monotonic() < end:
+                    self.idle.wait(max(0.0, end - time.monotonic()))
+            self.close()
+            self.status = "removed"
+        threading.Thread(target=wait_then_close, daemon=True, name=f"mcp-retire-{self.name}").start()
+
+    def _call(self, tool: str, arguments: dict, timeout: float, cancel=None) -> dict:
         with self.lock:
             if self.transport is None or not self.transport.alive():
                 # it stopped since its last call (a crash, an expired session): start it again; one that failed to
@@ -639,6 +669,7 @@ class McpHub:
         self.servers = {name: McpServer(name, cfg, self.settings) for name, cfg in servers.items()}
         self.threads: list[threading.Thread] = []
         self._routes: dict[str, tuple[McpServer, str]] = {}
+        self.reload_lock = threading.Lock()
 
     def start(self, wait: bool = False):
         """Start every server on its own thread (npx may download a package first: that must not delay the chat)."""
@@ -648,6 +679,37 @@ class McpHub:
             t.start()
         if wait:
             self.wait(None)
+
+    def reload(self, servers: dict[str, dict], settings: dict | None = None) -> dict:
+        """POST /v1/mcp/reload, SIGHUP: the configuration read again.  A new server starts, a removed one is closed
+        (its calls in progress first get up to timeout_s to finish), a changed one (any field of its entry) is replaced
+        by a new one started afresh, an unchanged one is left alone (its process, session and calls).  The settings
+        change in place.  -> {"added", "removed", "restarted", "unchanged"} (names)."""
+        with self.reload_lock:
+            old = self.servers
+            self.settings.update({**DEFAULTS, **(settings or {})})   # (no clear(): a call reads it meanwhile)
+            new, started, out = {}, [], {"added": [], "removed": [], "restarted": [], "unchanged": []}
+            for name, cfg in servers.items():
+                cur = old.get(name)
+                if cur is not None and cur.cfg == cfg:
+                    new[name] = cur
+                    out["unchanged"].append(name)
+                    continue
+                new[name] = McpServer(name, cfg, self.settings)
+                started.append(new[name])
+                out["restarted" if cur is not None else "added"].append(name)
+            gone = [s for name, s in old.items() if new.get(name) is not s]
+            out["removed"] = [s.name for s in gone if s.name not in new]
+            self.servers = new                           # (one assignment: a request sees the old set or the new)
+            self.routes()
+            grace = float(self.settings["timeout_s"])
+            for s in gone:
+                s.retire(grace)
+            threads = [threading.Thread(target=s.start, daemon=True, name=f"mcp-{s.name}") for s in started]
+            for t in threads:
+                t.start()
+            self.threads = threads
+            return out
 
     def wait(self, timeout: float | None) -> None:
         """Wait (up to `timeout` s in all) for servers that are still starting."""
@@ -659,7 +721,7 @@ class McpHub:
         """tool name the model sees -> (server, the tool's own name).  A server that stopped after it was ready keeps
         its tools here: a call starts it again."""
         out = {}
-        for s in self.servers.values():
+        for s in list(self.servers.values()):
             if s.status not in ("ready", "stopped"):
                 continue
             for t in s.tools:
@@ -727,7 +789,7 @@ class McpHub:
         """GET /mcp: every server, its state and its tools (for the web app)."""
         routes = self.routes()
         servers = []
-        for s in self.servers.values():
+        for s in list(self.servers.values()):
             names = {tool: n for n, (srv, tool) in routes.items() if srv is s}
             servers.append({"name": s.name, "transport": s.kind, "status": s.status, "error": s.error,
                             "info": s.info,
@@ -801,6 +863,14 @@ def settings_from(cfg: dict) -> dict:
 def hub_from_config(cfg: dict, mcp_config_path: str | None = None) -> McpHub | None:
     """The run config's `"mcp_servers"` (or `"mcpServers"`) plus the servers in the --mcp-config file (Claude
     Desktop's format: {"mcpServers": {...}}); a name in both takes the file's entry.  None when there are none."""
+    servers = config_servers(cfg, mcp_config_path)
+    if not servers:
+        return None
+    return McpHub(servers, settings_from(cfg))
+
+
+def config_servers(cfg: dict, mcp_config_path: str | None = None) -> dict[str, dict]:
+    """The servers hub_from_config starts (SystemExit for a bad entry)."""
     servers = {}
     servers.update(servers_from(cfg.get("mcp_servers"), "config mcp_servers"))
     servers.update(servers_from(cfg.get("mcpServers"), "config mcpServers"))
@@ -814,9 +884,7 @@ def hub_from_config(cfg: dict, mcp_config_path: str | None = None) -> McpHub | N
         if block is None:
             raise SystemExit(f"[maya] --mcp-config {mcp_config_path}: expected {{\"mcpServers\": {{...}}}}")
         servers.update(servers_from(block, f"--mcp-config {mcp_config_path}"))
-    if not servers:
-        return None
-    return McpHub(servers, settings_from(cfg))
+    return servers
 
 
 if __name__ == "__main__":                               # python -m serve.mcp config.json: list what a config offers

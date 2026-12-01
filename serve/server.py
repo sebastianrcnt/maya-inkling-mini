@@ -3129,6 +3129,8 @@ class Service:
         self.started_at = time.time()
         self.status_lock = threading.Lock()
         self.mcp = None                                  # serve/mcp.py's McpHub when MCP servers are configured
+        self.mcp_hub = None                              # ... kept while a reload left none (the next one adds to it)
+        self.mcp_config_path = None                      # --mcp-config (a reload reads it again)
         self.config_path = None                          # the run config (a context change is saved into it)
         self.savings = None                              # serve/savings.py's Ledger: what the API would have charged
         self.model_dir = None                            # the model's folder (free disk on the dashboard)
@@ -3740,6 +3742,37 @@ class Service:
             combined.unlink(missing_ok=True)
             raise
         return enc, combined
+
+    def reload_mcp(self) -> dict:
+        """POST /v1/mcp/reload and SIGHUP: the run config's "mcp_servers" (and --mcp-config) read again and applied to
+        the running servers (McpHub.reload: new ones start, removed ones close, changed ones restart, the rest stay).
+        The engine, its conversations and caches are not touched.  ValueError: the config could not be read or has a
+        bad entry (the servers stay as they were)."""
+        from serve.mcp import McpHub, config_servers, settings_from
+        try:
+            cfg = maya_names.env_in(json.loads(Path(self.config_path).read_text(encoding="utf-8-sig"))) \
+                if self.config_path else {}
+            if not isinstance(cfg, dict):
+                raise ValueError("the config is not a JSON object")
+            servers, settings = config_servers(cfg, self.mcp_config_path), settings_from(cfg)
+        except SystemExit as e:                          # (a bad entry: at a start it stops the start)
+            raise ValueError(str(e).removeprefix("[maya] ")) from None
+        except OSError as e:
+            raise ValueError(f"the config could not be read: {e}") from None
+        hub = self.mcp or self.mcp_hub
+        if hub is None:
+            if not servers:
+                return {"reload": {"added": [], "removed": [], "restarted": [], "unchanged": []}, "servers": [],
+                        "tools": 0}
+            hub = McpHub({}, settings)
+            atexit.register(hub.close)
+        changes = hub.reload(servers, settings)
+        self.mcp_hub = hub
+        self.mcp = hub if hub.servers else None
+        print("[maya] MCP reload: " + (", ".join(f"{k} {', '.join(v)}" for k, v in changes.items() if v and
+                                                k != "unchanged") or "nothing changed") +
+              (f" ({len(changes['unchanged'])} unchanged)" if changes["unchanged"] else ""), flush=True)
+        return {"reload": changes, **hub.status()}
 
     def close_for_restart(self):
         """Before the server ends for an update: the engine, the pictures encoder and the MCP servers stop first."""
@@ -7667,6 +7700,9 @@ def make_handler(svc: Service):
                 if path == "/v1/strata/cancel":
                     self._job_cancel()
                     return
+                if path == "/v1/mcp/reload":
+                    self._mcp_reload()
+                    return
                 if path == "/api/context":
                     self._context()
                     return
@@ -8178,6 +8214,21 @@ def make_handler(svc: Service):
             self._sse()
             self._stream_job(job, start)
 
+        def _mcp_reload(self):
+            """POST /v1/mcp/reload: the MCP servers from the config again (Service.reload_mcp) -> the new GET /mcp
+            status plus "reload" (what changed).  The API key when one is set (do_POST); without one only from this
+            PC, as model management's pull/delete/switch."""
+            self._body()
+            ip = self.client_address[0] if self.client_address else ""
+            if not svc.api_key and ip not in ("127.0.0.1", "::1", "::ffff:127.0.0.1"):
+                self._json(403, {"error": {"type": "permission_error",
+                                           "message": "set an API key to reload the MCP servers over the network"}})
+                return
+            try:
+                self._json(200, svc.reload_mcp())
+            except ValueError as e:
+                self._json(400, {"error": {"type": "invalid_request_error", "message": str(e)}})
+
         def _job_cancel(self):
             body = self._body()
             if not self._own_page("answers can be stopped"):
@@ -8530,6 +8581,7 @@ def wait_for_stop(stop: threading.Event, step: float = 0.5) -> None:
 # a signal while the engine loads, an exception, sys.exit - ends them on the way out (#1181: a SIGTERM during the load
 # left the engine alone, holding the GPUs and the RAM tier).
 _SPAWNED: list = []
+_SIGHUP_RELOAD = [None]     # main(): Service.reload_mcp - SIGHUP reloads the MCP servers (stop_signals)
 _STARTING = [True]          # until main() has the server up: a stop signal ends the engine and the server at once
 
 
@@ -8588,13 +8640,36 @@ atexit.register(end_spawned)
 
 
 def stop_signals(stop: threading.Event) -> None:
-    """SIGTERM, SIGINT (Ctrl+C), SIGHUP (the terminal closed) and Windows' SIGBREAK (Ctrl+Break) stop the server
+    """SIGTERM, SIGINT (Ctrl+C), SIGHUP (the terminal closed; without a terminal it reloads the MCP servers instead)
+    and Windows' SIGBREAK (Ctrl+Break) stop the server
     (request_stop).  A later one is ignored while it stops - but a second Ctrl+C raises KeyboardInterrupt: at once.  A
     signal that is ignored (nohup) stays ignored.  main() installs them before it starts the engine: one that comes
     while the engine loads (nothing is serving yet, nothing to wrap up) ends the engine and the server right there."""
     import signal
 
+    # SIGHUP: a server with no controlling terminal (a service, a container: no terminal to close) reloads its MCP
+    # servers instead (kill -HUP, docker kill -s HUP); MAYA_SIGHUP=reload or =stop chooses either way
+    hup_mode = os.environ.get("MAYA_SIGHUP", "").strip().lower()
+    if hup_mode not in ("reload", "stop"):
+        hup_mode = "stop"
+        if os.name != "nt":
+            try:
+                os.close(os.open("/dev/tty", os.O_RDONLY | os.O_NOCTTY))   # (fails without a controlling terminal)
+            except OSError:
+                hup_mode = "reload"
+
+    def reload_now():
+        try:
+            out = _SIGHUP_RELOAD[0]()
+            print(f"[maya] SIGHUP: MCP servers reloaded ({out.get('tools', 0)} tools)", flush=True)
+        except Exception as e:  # noqa: BLE001 - a bad config is reported, the server keeps going
+            print(f"[maya] SIGHUP: the MCP servers were not reloaded: {e}", flush=True)
+
     def on(signum, frame):
+        if (hup_mode == "reload" and signum == getattr(signal, "SIGHUP", None) and not _STARTING[0]
+                and _SIGHUP_RELOAD[0] is not None and not stop.is_set()):
+            threading.Thread(target=reload_now, daemon=True, name="mcp-reload").start()
+            return
         if stop.is_set():
             if signum == signal.SIGINT:
                 raise KeyboardInterrupt
@@ -8801,6 +8876,7 @@ def main() -> int:
         import strata_tokenizer as ST
         tok = ST.Tokenizer.from_dir(tpath)              # with the pack's own pre-tokenizer (GLM: glm4, #27)
     hub = hub_from_config(cfg, a.mcp_config)            # before the minutes of loading: a bad entry stops here
+    svc_mcp_config = str(Path(a.mcp_config).resolve()) if a.mcp_config else None
     # the model's own chat template (exported with its tokenizer), else the original model's.  A GLM-5.3-Flash pack's
     # copy is the one its GGUF carried (August's): the template zai-org publishes now renders the same prompts and
     # matches tool results to their calls without nested loops (zai-org/GLM-5.3-Flash PR #63: 100 parallel calls
@@ -9038,6 +9114,8 @@ def main() -> int:
                       ", ".join(f"{k}={v}" for k, v in svc.shared.items()), flush=True)
         except (OSError, ValueError):
             svc.shared = {}
+    svc.mcp_config_path = svc_mcp_config
+    _SIGHUP_RELOAD[0] = svc.reload_mcp                  # (stop_signals: SIGHUP reloads the MCP servers once serving)
     if hub is not None:
         import atexit
         svc.mcp = hub
