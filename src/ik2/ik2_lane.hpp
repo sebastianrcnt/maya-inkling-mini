@@ -32,6 +32,17 @@ struct LayerW {
     int ty_gu = 0, ty_d = 0;
 };
 
+/// Where a layer's experts are when not all of them are in host memory (the SSD tier): start() -1 - in host memory, at
+/// LayerW's base + e stride - else a hold on its read; ready() its bytes (gate, up, down back to back at LayerW's
+/// offsets) once read (null: the read failed); end() the hold let go.  Any thread.
+class Source {
+public:
+    virtual ~Source() = default;
+    virtual int start(int layer, int e) = 0;
+    virtual const uint8_t* ready(int hold) = 0;
+    virtual void end(int hold) = 0;
+};
+
 /// The lane: a thread polls the job's seq (spins while jobs come, naps when they stop), runs each job's experts on
 /// the lane threads (gate / up rows and the SwiGLU, then down rows, in pieces) and writes the rows and its seq.
 class Server {
@@ -51,11 +62,18 @@ public:
     unsigned long long experts() const { return n_done_.load(); }
     /// one job run here and now (the polling thread not involved): n experts of layer l - the calibration's timing
     double time_experts(int layer, const int* e, int n, const float* x, int reps);
+    /// the experts not in host memory read through src (null: every expert in host memory) - before any job
+    void set_source(Source* src) { src_ = src; }
+    /// (the SSD tier) experts the lane read from disk, and its jobs' time waiting for their reads (us)
+    unsigned long long disk_experts() const { return n_disk_.load(); }
+    double disk_wait_us() const { return wait_us_.load(); }
 
 private:
     void loop();
     void run(uint32_t seq);
-    void compute(int layer, const int* e, const float* sg, const float* su, int n, const float* x, float* y);
+    // n experts of `layer`, expert i's bytes at base[i], its rows to y + row[i] C
+    void compute(int layer, const uint8_t* const* base, const int* row, const float* sg, const float* su, int n,
+                 const float* x, float* y);
     int C_, F_;
     float gcap_, ucap_;
     std::vector<LayerW> L_;
@@ -65,6 +83,9 @@ private:
     std::atomic<bool> quit_{false};
     std::atomic<unsigned long long> n_done_{0};
     std::atomic<double> us_[2];
+    Source* src_ = nullptr;
+    std::atomic<unsigned long long> n_disk_{0};
+    std::atomic<double> wait_us_{0.0};
     struct Hist {
         unsigned long long n = 0;
         double sum = 0, max = 0;

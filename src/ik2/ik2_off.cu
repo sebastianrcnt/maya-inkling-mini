@@ -3,6 +3,8 @@
 
 #include "ik2_exact.h"
 
+#include <cuda_fp16.h>
+
 namespace ik2::k {
 namespace {
 
@@ -12,15 +14,58 @@ __device__ __forceinline__ const uint8_t* off_src(const uint8_t* host, size_t hs
     return hstride ? host + (size_t) e * hstride : ((const uint8_t* const*) host)[e];
 }
 
+// nanoseconds, for the waits' 20 s guards
+__device__ __forceinline__ unsigned long long globaltimer() {
+#ifdef MAYA_USE_HIP   // (AMD: no PTX timer - the constant 100 MHz wall clock of RDNA 3 / 4, 10 ns a tick)
+    return (unsigned long long) wall_clock64() * 10ull;
+#else
+    unsigned long long t;
+    asm volatile("mov.u64 %0, %%globaltimer;" : "=l"(t));
+    return t;
+#endif
+}
+
+// (lane 0; the SSD tier) the copies listed whose source is null - experts on disk, fe[j] the expert of copy j - posted
+// to the host's reader as one job, waited for, and their sources set to the slots it read them into.  A reader that
+// fails (or is silent for 20 s) leaves the copy reading its own destination (no fault; the counters say so).
+__device__ void ssd_resolve(ik2::ssd::SsdBox box, uint32_t seq, int layer, OffFetch* fl, const int* fe, int n_fetch,
+                            OffCount* cnt) {
+    int idx[kOffMaxK], nd = 0;
+    for (int j = 0; j < n_fetch; ++j)
+        if (!fl->src[j]) box.job->e[nd] = fe[j], idx[nd++] = j;
+    if (nd == 0) return;
+    box.job->n = nd;
+    box.job->layer = layer;
+    __threadfence_system();
+    *(volatile uint32_t*) &box.job->seq = seq;
+    const unsigned long long t0 = globaltimer();
+    bool late = false;
+    while (*(const volatile uint32_t*) &box.done->seq != seq) {
+        __nanosleep(128);
+        if (globaltimer() - t0 > 20000000000ull) {
+            late = true;
+            break;
+        }
+    }
+    __threadfence();
+    const bool err = late || *(const volatile uint32_t*) &box.done->err;
+    for (int k = 0; k < nd; ++k) {
+        const uint8_t* p = late ? nullptr : (const uint8_t*) *(const volatile unsigned long long*) &box.done->src[k];
+        fl->src[idx[k]] = p ? p : fl->dst[idx[k]];
+    }
+    if (err) ++cnt->disk_err;
+}
+
 __global__ void off_fetch_plan_kernel(const uint8_t** blob, const int* __restrict__ top, int K, int key0,
                                       const uint8_t* host, size_t hstride, OffStage st, OffFetch* fl, OffCount* cnt,
-                                      uint32_t* heat) {
+                                      uint32_t* heat, ik2::ssd::SsdBox box, int layer, size_t ebytes) {
     const int lane = threadIdx.x;
     uint32_t seq = 0;
     if (lane == 0) seq = ++cnt->seq;
     seq = __shfl_sync(0xffffffffu, seq, 0);
     if (heat && lane < K) atomicAdd(heat + key0 + top[lane], 1u);
     int n_fetch = 0, n_tier = 0, n_stage = 0;
+    int fe[kOffMaxK];
     for (int i = 0; i < K; ++i) {
         if (blob[i]) {   // in the tier
             ++n_tier;
@@ -55,18 +100,25 @@ __global__ void off_fetch_plan_kernel(const uint8_t** blob, const int* __restric
                 blob[i] = dst;
                 fl->src[n_fetch] = off_src(host, hstride, top[i]);
                 fl->dst[n_fetch] = dst;
+                fe[n_fetch] = top[i];
                 ++n_fetch;
             }
         }
         __syncwarp();
     }
     if (lane == 0) {
+        if (box.job) {
+            int nd = 0;
+            for (int j = 0; j < n_fetch; ++j) nd += fl->src[j] == nullptr;
+            cnt->disk += (unsigned long long) nd;
+            ssd_resolve(box, seq, layer, fl, fe, n_fetch, cnt);
+        }
         fl->n = n_fetch;
         cnt->picks += (unsigned long long) K;
         cnt->tier += (unsigned long long) n_tier;
         cnt->stage += (unsigned long long) n_stage;
         cnt->fetched += (unsigned long long) n_fetch;
-        cnt->bytes += (unsigned long long) n_fetch * hstride;
+        cnt->bytes += (unsigned long long) n_fetch * (ebytes ? ebytes : hstride);
     }
 }
 
@@ -188,13 +240,15 @@ __global__ void off_lane_plan_kernel(const uint8_t** blob, const int* __restrict
                                      const uint8_t* host, size_t hstride, OffStage st, OffFetch* fl, OffCount* cnt,
                                      uint32_t* heat, const LaneCost* __restrict__ cost, int fmt,
                                      const float* __restrict__ xin, int C, const float* __restrict__ sg,
-                                     const float* __restrict__ su, int layer, LaneJob* job, LaneState* ls, int* cls) {
+                                     const float* __restrict__ su, int layer, LaneJob* job, LaneState* ls, int* cls,
+                                     ik2::ssd::SsdBox box, size_t ebytes) {
     const int lane = threadIdx.x;
     uint32_t seq = 0;
     if (lane == 0) seq = ++cnt->seq;
     seq = __shfl_sync(0xffffffffu, seq, 0);
     if (heat && lane < K) atomicAdd(heat + key0 + top[lane], 1u);
     int miss[kOffMaxK], nm = 0, n_gpu = 0, n_stage = 0;
+    int dmiss[kOffMaxK], nd = 0;   // (the SSD tier: the misses on disk, put last - the lane's end of the list)
     for (int i = 0; i < K; ++i) {
         if (blob[i]) {   // in the tier
             ++n_gpu;
@@ -204,12 +258,16 @@ __global__ void off_lane_plan_kernel(const uint8_t** blob, const int* __restrict
         if (f >= 0) {    // in staging from an earlier visit
             if (lane == 0) st.used[f] = seq, blob[i] = st.data + (size_t) f * st.sb;
             ++n_gpu, ++n_stage;
+        } else if (box.job && !off_src(host, hstride, top[i])) {
+            dmiss[nd++] = i;
         } else {
             miss[nm++] = i;
         }
         __syncwarp();
     }
-    // the split: n_cpu of the nm misses on the lane, the rest fetched - the one whose slower side ends first
+    for (int k = 0; k < nd; ++k) miss[nm++] = dmiss[k];
+    // the split: n_cpu of the nm misses on the lane, the rest fetched - the one whose slower side ends first (the
+    // misses on disk, the list's last nd, on the lane but where every miss is fetched)
     const LaneCost cs = *cost;
     int n_cpu = 0;
     if (cs.force == 1) {
@@ -218,7 +276,7 @@ __global__ void off_lane_plan_kernel(const uint8_t** blob, const int* __restrict
         n_cpu = nm;
     } else {
         float best = 3.4e38f;
-        for (int n = 0; n <= nm; ++n) {
+        for (int n = nd; n <= nm; ++n) {
             const float tc = n ? cs.lat + n * cs.cpu[fmt] : 0.0f;
             const float tg = (n_gpu + nm - n) * cs.gpu[fmt] + (nm - n) * cs.fetch[fmt];
             const float t = fmaxf(tc, tg);
@@ -227,7 +285,7 @@ __global__ void off_lane_plan_kernel(const uint8_t** blob, const int* __restrict
     }
     if (lane == 0) {
         for (int i = 0; i < K; ++i) cls[i] = 0;
-        int n_fetch = 0;
+        int n_fetch = 0, fe[kOffMaxK];
         for (int m = 0; m < nm - n_cpu; ++m) {
             const int i = miss[m];
             const int s = stage_take(st, key0 + top[i], seq);
@@ -235,7 +293,12 @@ __global__ void off_lane_plan_kernel(const uint8_t** blob, const int* __restrict
             blob[i] = dst;
             fl->src[n_fetch] = off_src(host, hstride, top[i]);
             fl->dst[n_fetch] = dst;
+            fe[n_fetch] = top[i];
             ++n_fetch;
+        }
+        if (box.job) {
+            cnt->disk += (unsigned long long) nd;
+            ssd_resolve(box, seq, layer, fl, fe, n_fetch, cnt);
         }
         fl->n = n_fetch;
         for (int k = 0; k < n_cpu; ++k) {
@@ -252,7 +315,7 @@ __global__ void off_lane_plan_kernel(const uint8_t** blob, const int* __restrict
         cnt->tier += (unsigned long long) (n_gpu - n_stage);
         cnt->stage += (unsigned long long) n_stage;
         cnt->fetched += (unsigned long long) n_fetch;
-        cnt->bytes += (unsigned long long) n_fetch * hstride;
+        cnt->bytes += (unsigned long long) n_fetch * (ebytes ? ebytes : hstride);
         cnt->cpu += (unsigned long long) n_cpu;
     }
     if (n_cpu > 0) {   // the input beside the job, then the flag the lane waits for
@@ -359,16 +422,6 @@ __global__ void __launch_bounds__(256) off_down_x_kernel(const uint8_t* const* b
     if ((threadIdx.x & 3) == 0 && r < C) y[(size_t) slot * C + r] = d;
 }
 
-// nanoseconds, for the lane's 20 s guard
-__device__ __forceinline__ unsigned long long globaltimer() {
-#ifdef MAYA_USE_HIP   // (AMD: no PTX timer - the constant 100 MHz wall clock of RDNA 3 / 4, 10 ns a tick)
-    return (unsigned long long) wall_clock64() * 10ull;
-#else
-    unsigned long long t;
-    asm volatile("mov.u64 %0, %%globaltimer;" : "=l"(t));
-    return t;
-#endif
-}
 __global__ void off_lane_wait_kernel(LaneState* ls, const LaneDone* done, int C, float* __restrict__ y) {
     __shared__ int n;
     if (threadIdx.x == 0) {
@@ -404,11 +457,58 @@ __global__ void off_lane_wait_kernel(LaneState* ls, const LaneDone* done, int C,
     }
 }
 
+// the next layer's router on x: sigmoid(logit) + bias each expert (FP16 weights, F32 sums - a guess, not the routing),
+// then the n largest posted (one block; lg [E] in shared memory)
+__global__ void __launch_bounds__(256) off_ahead_kernel(const uint16_t* __restrict__ w, const float* __restrict__ pb, int E,
+                                                        const float* __restrict__ x, int C, int n, int layer,
+                                                        ik2::ssd::SsdAhead* box) {
+    extern __shared__ float lg[];
+    const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31, nw = blockDim.x >> 5;
+    for (int e = warp; e < E; e += nw) {
+        const __half* row = (const __half*) w + (size_t) e * C;
+        float acc = 0.0f;
+        for (int i = lane; i < C; i += 32) acc += __half2float(row[i]) * x[i];
+        for (int o = 16; o; o >>= 1) acc += __shfl_xor_sync(0xffffffffu, acc, o);
+        if (lane == 0) lg[e] = 1.0f / (1.0f + __expf(-acc)) + (pb ? pb[e] : 0.0f);
+    }
+    __syncthreads();
+    if (warp != 0) return;
+    for (int k = 0; k < n; ++k) {
+        float best = -3.4e38f;
+        int bi = -1;
+        for (int e = lane; e < E; e += 32)
+            if (lg[e] > best) best = lg[e], bi = e;
+        for (int o = 16; o; o >>= 1) {
+            const float ob = __shfl_xor_sync(0xffffffffu, best, o);
+            const int oi = __shfl_xor_sync(0xffffffffu, bi, o);
+            if (ob > best || (ob == best && oi >= 0 && (bi < 0 || oi < bi))) best = ob, bi = oi;
+        }
+        if (lane == 0) {
+            box->e[k] = bi;
+            if (bi >= 0) lg[bi] = -3.4e38f;
+        }
+        __syncwarp();
+    }
+    if (lane == 0) {
+        box->n = n;
+        box->layer = layer;
+        __threadfence_system();
+        *(volatile uint32_t*) &box->seq = *(volatile uint32_t*) &box->seq + 1;
+    }
+}
+
 }  // namespace
 
 void off_fetch_plan(const uint8_t** blob, const int* top, int K, int key0, const uint8_t* host, size_t hstride,
-                    OffStage st, OffFetch* fl, OffCount* cnt, uint32_t* heat, cudaStream_t s) {
-    off_fetch_plan_kernel<<<1, 32, 0, s>>>(blob, top, K, key0, host, hstride, st, fl, cnt, heat);
+                    OffStage st, OffFetch* fl, OffCount* cnt, uint32_t* heat, cudaStream_t s, ik2::ssd::SsdBox box,
+                    int layer, size_t ebytes) {
+    off_fetch_plan_kernel<<<1, 32, 0, s>>>(blob, top, K, key0, host, hstride, st, fl, cnt, heat, box, layer, ebytes);
+}
+
+void off_ahead(const uint16_t* router16, const float* probs_b, int E, const float* x, int C, int n, int layer,
+               ik2::ssd::SsdBox box, cudaStream_t s) {
+    off_ahead_kernel<<<1, 256, (size_t) E * 4, s>>>(router16, probs_b, E, x, C, n < ik2::ssd::kAheadMax ? n : ik2::ssd::kAheadMax,
+                                                    layer, box.ahead);
 }
 
 void off_fetch_plan_win(const uint8_t** blob, const int* n, const int* row, int GM, const int* top, int S, int key0,
@@ -424,9 +524,9 @@ void off_fetch_copy(const OffFetch* fl, size_t bytes, int blocks, cudaStream_t s
 void off_lane_plan(const uint8_t** blob, const int* top, int K, int key0, const uint8_t* host, size_t hstride,
                    OffStage st, OffFetch* fl, OffCount* cnt, uint32_t* heat, const LaneCost* cost, int fmt,
                    const float* x, int C, const float* sg, const float* su, int layer, LaneJob* job, LaneState* ls,
-                   int* cls, cudaStream_t s) {
+                   int* cls, cudaStream_t s, ik2::ssd::SsdBox box, size_t ebytes) {
     off_lane_plan_kernel<<<1, 32, 0, s>>>(blob, top, K, key0, host, hstride, st, fl, cnt, heat, cost, fmt, x, C, sg, su,
-                                          layer, job, ls, cls);
+                                          layer, job, ls, cls, box, ebytes);
 }
 
 void off_gate_up_x(const uint8_t* const* blob, const int* cls, int K, int ty, size_t eb0, const float* x, int C, int F,

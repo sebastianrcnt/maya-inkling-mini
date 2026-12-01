@@ -28,6 +28,7 @@
 #include "ik2_kernels.cuh"
 #include "ik2_lane.hpp"
 #include "ik2_off.cuh"
+#include "ik2_ssd.hpp"
 #include "ik2_tier.hpp"
 #include "mm3_link.cuh"   // (two GPUs: the copies between them, peer only where tested)
 #include "maya/artifact/gguf_reader.hpp"
@@ -2406,6 +2407,62 @@ struct OffState {
 };
 OffState g_offs;
 bool g_lane = false;   // IK2_LANE: the offload path's lane-parity mode (set at load)
+
+// ---- the SSD tier (ik2_ssd.hpp; the offload path where its experts do not all fit in RAM): the VRAM tier as ever,
+// the most valued of the rest pinned in RAM, the others read from the model's files when a token picks one.  Off
+// (every expert the VRAM tier does not hold pinned, as before) wherever they fit; IK2_SSD=1 / 0: on / off.
+struct SsdState {
+    bool on = false;
+    int E = 0;
+    std::vector<uint8_t> disk;                 // [n_layer * E] 1: on disk - neither in the VRAM tier nor pinned
+    std::vector<uint8_t> inram;                // [n_layer * E] 1: pinned in RAM (the lane reads it in place)
+    std::unique_ptr<ik2::ssd::Store> store;   // the read cache
+    std::unique_ptr<ik2::ssd::Server> server;
+    ik2::ssd::SsdBox box;                      // (the GPU's view of the mailboxes)
+    void *job_h = nullptr, *done_h = nullptr, *ahead_h = nullptr;
+    int ahead_n = 0;                           // the lookahead's guesses a visit (IK2_SSD_AHEAD; 0: none)
+    // (prompts: the copies from read-cache slots still under way - their event, their slot - let go once done)
+    std::vector<std::pair<cudaEvent_t, int>> pend;
+    std::vector<cudaEvent_t> ev_free;
+    unsigned long long pf_disk = 0;            // a prompt's experts read from disk
+    long long c0[6] = {};                      // (the CLI: the read cache's counters when the generation starts)
+};
+SsdState g_ssd;
+inline bool ssd_disk(int l, int e) { return g_ssd.on && g_ssd.disk[(size_t) l * g_ssd.E + e]; }
+// the prompts' copies from the read cache that are done: their slots let go (all: waited for first)
+void ssd_reap(bool all) {
+    auto& P = g_ssd.pend;
+    size_t k = 0;
+    for (size_t i = 0; i < P.size(); ++i) {
+        if (!all && cudaEventQuery(P[i].first) != cudaSuccess) {
+            cudaGetLastError();
+            P[k++] = P[i];
+            continue;
+        }
+        if (all) CU(cudaEventSynchronize(P[i].first));
+        g_ssd.store->unpin(P[i].second);
+        g_ssd.ev_free.push_back(P[i].first);
+    }
+    P.resize(k);
+}
+// The lane's experts on disk, through the read cache (ik2_lane.hpp's Source)
+struct SsdLaneSource : ik2::lane::Source {
+    static constexpr int kFail = 1 << 30;
+    int start(int layer, int e) override {
+        // (not pinned - on disk, or a VRAM tier expert whose slot a prompt took: read through the cache)
+        if (g_ssd.inram[(size_t) layer * g_ssd.E + e]) return -1;
+        const int s = g_ssd.store->request(layer, e);
+        return s < 0 ? kFail : s;
+    }
+    const uint8_t* ready(int h) override {
+        if (h == kFail || !g_ssd.store->wait(h)) return nullptr;
+        return g_ssd.store->ptr(h);
+    }
+    void end(int h) override {
+        if (h != kFail) g_ssd.store->unpin(h);
+    }
+};
+SsdLaneSource g_ssd_src;
 // The VRAM tier's order (ik2_tier.hpp, set at load; IK2_TIER_ORDER=layers / picks: tests): each expert key's place
 // in the whole-layer order where the tier was filled that way, empty for picks a byte (v1.1.82's order) - the KV
 // lending and GPU 1's share then take the same order.  g_tier_h_picks: the share of the profile's picks v1.1.82's
@@ -2764,13 +2821,48 @@ void run_prefill_moe(const Model& M, Layer& Ly, int l, int vis, int T, const uin
             auto& rc = g_offs.ring_full[pi];
             int issued = 0;
             X.miss_pos.assign(c.E, -1);
+            // (the SSD tier: the misses on disk asked of the read cache ahead of their copies - up to `win` of them
+            //  pinned and on their way - each one's slot let go once its copy is done)
+            std::vector<int> pre;
+            int ra = 0;
+            const int win = g_ssd.on ? (int) std::clamp<size_t>(g_ssd.store->slots() / 4, 1, 64) : 0;
+            auto read_ahead = [&]() {
+                if (!g_ssd.on) return;
+                if (pre.empty()) pre.assign((size_t) n_miss, -1);
+                int out = 0;
+                for (int m = issued; m < ra; ++m) out += pre[(size_t) m] >= 0;
+                for (ra = std::max(ra, issued); ra < n_miss && out < win; ++ra)
+                    if (ssd_disk(l, X.miss_exps[(size_t) ra]))
+                        if ((pre[(size_t) ra] = g_ssd.store->request(l, X.miss_exps[(size_t) ra])) >= 0) ++out;
+            };
             auto issue = [&]() {
+                const int m = issued;
                 const int e = X.miss_exps[issued++];
                 const int r = g_offs.ring_hand[pi];
                 g_offs.ring_hand[pi] = (r + 1) % st.n;
                 uint8_t* dst = st.data + (size_t) r * st.sb;
                 if (cst != g_s) CU(cudaStreamWaitEvent(cst, rf[r], 0));
-                XC.copy_in(Ly, e, dst, cst);
+                if (ssd_disk(l, e)) {
+                    ssd_reap(false);
+                    read_ahead();
+                    const int sl = pre[(size_t) m] >= 0 ? pre[(size_t) m] : g_ssd.store->request(l, e);
+                    pre[(size_t) m] = -1;
+                    if (sl >= 0 && g_ssd.store->wait(sl)) {
+                        CU(cudaMemcpyAsync(dst, g_ssd.store->ptr(sl), Ly.slot_bytes, cudaMemcpyHostToDevice, cst));
+                        XC.bytes_up += Ly.slot_bytes;
+                        cudaEvent_t ev;
+                        if (g_ssd.ev_free.empty()) CU(cudaEventCreateWithFlags(&ev, cudaEventDisableTiming));
+                        else ev = g_ssd.ev_free.back(), g_ssd.ev_free.pop_back();
+                        CU(cudaEventRecord(ev, cst));
+                        g_ssd.pend.push_back({ev, sl});
+                    } else {   // (no slot, or the read failed: from where the files are mapped)
+                        if (sl >= 0) g_ssd.store->unpin(sl);
+                        XC.copy_in(Ly, e, dst, cst);
+                    }
+                    ++g_ssd.pf_disk;
+                } else {
+                    XC.copy_in(Ly, e, dst, cst);
+                }
                 if (cst != g_s) CU(cudaEventRecord(rc[r], cst));
                 X.slot_ptrs[e] = dst;
                 X.miss_pos[e] = r;
@@ -2835,6 +2927,7 @@ void run_prefill_moe(const Model& M, Layer& Ly, int l, int vis, int T, const uin
                 return;
             }
 #endif
+            read_ahead();
             while (issued < std::min(n_miss, st.n)) issue();
             XC.t_up += now() - tu;
             for (int e = 0; e < c.E; ++e) {
@@ -2848,6 +2941,9 @@ void run_prefill_moe(const Model& M, Layer& Ly, int l, int vis, int T, const uin
                 }
             }
             if (n_miss) CU(cudaMemsetAsync(st.tag, 0xff, (size_t) st.n * 4, g_s));   // (no decode copy left there)
+            for (size_t m = 0; m < pre.size(); ++m)   // (asked ahead but not copied: none, as the misses all were)
+                if (pre[m] >= 0) g_ssd.store->unpin(pre[m]);
+            if (g_ssd.on) ssd_reap(false);
             return;
         }
         const bool pf = X.pf_layers[l % Work::kPfRing] == l;
@@ -3482,6 +3578,13 @@ void pf1_add(Work& W, int T, int C) {
 }
 
 // one token's launches: its embedding row in W.emb_h and its position in W.pos_h[0] (pinned host; copied first)
+// (the SSD tier) the next visit's layer's likely experts, from its router on this visit's input, posted for the reader
+void ssd_ahead(Model& M, int vis, Work& W) {
+    if (!g_ssd.on || g_ssd.ahead_n <= 0 || vis + 1 >= M.c.n_visit) return;
+    const Layer& Ln = M.L[M.V[vis + 1].l];
+    k::off_ahead(Ln.router16, Ln.probs_b, M.c.E, W.xq, M.c.C, g_ssd.ahead_n, M.V[vis + 1].l, g_ssd.box, g_s);
+}
+
 void fast_token_launches(Model& M, Work& W, OutMode out_mode) {
     const Config& c = M.c;
     const int C = c.C, HD = c.H * c.D, KD = c.KV * c.D, HR = c.H * c.d_rel;
@@ -3795,7 +3898,8 @@ void fast_token_launches(Model& M, Work& W, OutMode out_mode) {
             if (g_lane) {   // (lane parity: every expert in ik2_exact.h's sums, the CPU lane beside the fetch)
                 k::off_lane_plan(W.blob, rtop, c.K, l * c.E, g_offs.host[l], g_offs.tab ? 0 : Ly.slot_bytes, st, g_offs.fl, g_offs.cnt,
                                  g_offs.heat, g_offs.cost, g_offs.fmt[l], W.xq, C, W.sg, W.su, l, g_offs.job_d,
-                                 g_offs.ls, g_offs.cls, g_s);
+                                 g_offs.ls, g_offs.cls, g_s, g_ssd.box, Ly.slot_bytes);
+                ssd_ahead(M, vis, W);
                 k::off_fetch_copy(g_offs.fl, Ly.slot_bytes, g_offs.blocks, g_s);
                 k::off_gate_up_x(W.blob, g_offs.cls, c.K, Ly.ty[0], Ly.eb[0], W.xq, C, c.F, W.sg, W.su, c.gate_cap,
                                  c.up_cap, g_offs.hx, g_s);
@@ -3805,7 +3909,8 @@ void fast_token_launches(Model& M, Work& W, OutMode out_mode) {
                 continue;
             }
             k::off_fetch_plan(W.blob, rtop, c.K, l * c.E, g_offs.host[l], g_offs.tab ? 0 : Ly.slot_bytes, st, g_offs.fl, g_offs.cnt,
-                              g_offs.heat, g_s);
+                              g_offs.heat, g_s, g_ssd.box, l, Ly.slot_bytes);
+            ssd_ahead(M, vis, W);
             k::off_fetch_copy(g_offs.fl, Ly.slot_bytes, g_offs.blocks, g_s);
         }
         if (exp_tc) {
@@ -4385,6 +4490,8 @@ bool lane_init(Model& M, const std::string& want, int threads) {
         CU(cudaMemsetAsync(g_offs.cls, 0, k::kOffMaxK * 4, g_s));
         CU(cudaStreamSynchronize(g_s));
     }
+    for (int f = 0; f < 2; ++f)   // (the SSD tier: a layer with none of its experts in RAM is not timed)
+        if (lay[f] >= 0 && n_host(lay[f]) == 0) lay[f] = -1;
     for (int f = 0; f < 2 && !have; ++f) {
         const int l = lay[f];
         if (l < 0) continue;
@@ -4454,6 +4561,7 @@ void fast_token(Model& M, int tok, int pos, OutMode out_mode, std::vector<float>
     const Config& c = M.c;
     Work& W = dev_work(0);
     lend_check(M, pos + 1, true);
+    if (g_ssd.on && !g_ssd.pend.empty()) ssd_reap(true);   // (a prompt's copies from the read cache: their slots back)
     if (g_off) off_tables(M);
     if (g_lane) {   // (the lane re-timed as it runs: its figure sent when it moved by more than a tenth - a busy PC)
         bool moved = false;
@@ -9297,6 +9405,143 @@ int main(int argc, char** argv) {
             const double tp0 = now();
             for (int l = 0; l < c.n_layer; ++l)
                 for (int e = 0; e < c.E; ++e) M.L[l].nopin[e] = EC.loc[(size_t) l * c.E + e] >= 0;
+            // The SSD tier: where the experts the VRAM tier does not hold are more than the RAM there is for them
+            // (MemAvailable now less a margin: IK2_RAM_MARGIN_GB, else an eighth of the RAM, at least 8 GiB), only the
+            // most valued of them are pinned (IK2_WARM's picks a byte; IK2_RAM_STORE_GB: that many GiB at most) and
+            // the rest read from the files when a token picks one, into a read cache of their own (IK2_SSD_CACHE_GB).
+            // IK2_SSD=1: on even where they fit (tests); 0: off (every one pinned, as before).  One GPU only.
+            {
+                const char* se = getenv("IK2_SSD");
+                const int ssd_set = se && *se ? std::atoi(se) : -1;
+                const double GiB = 1073741824.0;
+                uint64_t need = 0;
+                for (int l = 0; l < c.n_layer; ++l)
+                    for (int e = 0; e < c.E; ++e) need += M.L[l].nopin[e] ? 0 : M.L[l].slot_bytes;
+                uint64_t total = 0;
+                if (FILE* mi = std::fopen("/proc/meminfo", "r")) {
+                    char line[256];
+                    unsigned long long kb = 0;
+                    while (std::fgets(line, sizeof line, mi))
+                        if (std::sscanf(line, "MemTotal: %llu kB", &kb) == 1) total = (uint64_t) kb * 1024;
+                    std::fclose(mi);
+                }
+                const uint64_t avail = host_ram_avail();
+                const uint64_t margin = getenv("IK2_RAM_MARGIN_GB") ? (uint64_t) (std::atof(getenv("IK2_RAM_MARGIN_GB")) * GiB)
+                                                                     : ik2::ssd::default_margin(total);
+                const uint64_t budget = ik2::ssd::ram_budget(avail, margin);
+                size_t max_sb = 0;
+                for (int l = 0; l < c.n_layer; ++l) max_sb = std::max(max_sb, M.L[l].slot_bytes);
+                // (the read cache: IK2_SSD_CACHE_GB, else a tenth of the budget - between 128 experts and 8 GiB)
+                uint64_t cache_b = getenv("IK2_SSD_CACHE_GB") ? (uint64_t) (std::atof(getenv("IK2_SSD_CACHE_GB")) * GiB)
+                                                               : std::clamp<uint64_t>(budget / 10, (uint64_t) 128 * max_sb,
+                                                                                      std::max<uint64_t>((uint64_t) 8 << 30, (uint64_t) 128 * max_sb));
+                const char* rs = getenv("IK2_RAM_STORE_GB");
+                const uint64_t ram_b = rs && *rs ? (uint64_t) (std::atof(rs) * GiB) : (budget > cache_b ? budget - cache_b : 0);
+                const bool want = ssd_set == 1 || (ssd_set != 0 && need > (rs && *rs ? ram_b : budget));
+                if (want && (g_two.want || dual())) {
+                    std::printf("NOTE maya-ik2: the SSD tier is for one GPU - every expert the VRAM tier does not hold is "
+                                "pinned (%.1f GiB; %.1f GiB of RAM free)\n", need / GiB, avail / GiB);
+                } else if (want) {
+                    std::vector<char> vram((size_t) c.n_layer * c.E);
+                    std::vector<size_t> sb(c.n_layer);
+                    for (int l = 0; l < c.n_layer; ++l) {
+                        sb[l] = M.L[l].slot_bytes;
+                        for (int e = 0; e < c.E; ++e) vram[(size_t) l * c.E + e] = M.L[l].nopin[e];
+                    }
+                    std::vector<uint8_t> ram;
+                    const uint64_t got = ik2::ssd::plan_ram(off_value, vram, sb, c.E, ram_b, ram);
+                    g_ssd.E = c.E;
+                    g_ssd.disk.assign((size_t) c.n_layer * c.E, 0);
+                    g_ssd.inram = ram;
+                    uint64_t n_v = 0, n_r = 0, n_d = 0, b_v = 0, b_d = 0;
+                    double pk_v = 0, pk_r = 0, pk_d = 0;
+                    for (int l = 0; l < c.n_layer; ++l)
+                        for (int e = 0; e < c.E; ++e) {
+                            const size_t k = (size_t) l * c.E + e;
+                            const double pk = off_value.empty() ? 1.0 : off_value[k];
+                            if (vram[k]) ++n_v, b_v += sb[l], pk_v += pk;
+                            else if (ram[k]) ++n_r, pk_r += pk;
+                            else ++n_d, b_d += sb[l], pk_d += pk, g_ssd.disk[k] = 1, M.L[l].nopin[e] = 1;
+                        }
+                    const double pk_all = std::max(1e-30, pk_v + pk_r + pk_d);
+                    g_ssd.on = n_d > 0;
+                    std::printf("expert placement: VRAM %llu experts (%.1f GiB, %.0f%% of the profile's picks), RAM %llu "
+                                "pinned (%.1f GiB, %.0f%%), disk %llu (%.1f GiB, %.0f%%) read from the model's files as "
+                                "tokens pick them%s; RAM for experts %.1f GiB (MemAvailable %.1f less a margin of %.1f%s)\n",
+                                (unsigned long long) n_v, b_v / GiB, 100.0 * pk_v / pk_all, (unsigned long long) n_r,
+                                got / GiB, 100.0 * pk_r / pk_all, (unsigned long long) n_d, b_d / GiB,
+                                100.0 * pk_d / pk_all, off_value.empty() ? " (no profile: IK2_WARM ranks them)" : "",
+                                budget / GiB, avail / GiB, margin / GiB, rs && *rs ? "; IK2_RAM_STORE_GB caps the pinned" : "");
+                    if (!g_ssd.on) std::printf("expert placement: none on disk - the SSD tier is off\n");
+                    if (g_ssd.on && g_off_draft) {
+                        std::printf("NOTE maya-ik2: drafting is off with the SSD tier (its verify window reads every miss "
+                                    "from RAM)\n");
+                        for (auto& st : g_offs.wstage) cudaFree(st.data), cudaFree(st.tag), cudaFree(st.used), cudaFree(st.hand);
+                        g_offs.wstage.clear();
+                        g_off_draft = false;
+                        g_off_measure = false;
+                    }
+                    if (g_ssd.on) {   // the read cache, its readers and the GPU's mailboxes
+                        cache_b = std::max<uint64_t>(cache_b, (uint64_t) 16 * max_sb);
+                        std::vector<ik2::ssd::Store::Geo> geo(c.n_layer);
+                        std::vector<int> nparts(c.n_layer, 0);
+                        for (const auto& J : exp_jobs) {
+                            const Layer& Ly = M.L[J.l];
+                            ik2::ssd::Store::Geo& g = geo[J.l];
+                            const int p = nparts[J.l]++;
+                            if (p >= 3) die("the SSD tier: a layer of more than three expert tensors");
+                            size_t dst = 0;
+                            for (int r = 0; r < J.roles[0]; ++r) dst += Ly.eb[r];
+                            g.n_exp = c.E;
+                            g.file[p] = S.file_of(J.name);
+                            g.off[p] = S.file_offset(J.name);
+                            g.stride[p] = tensor_bytes(*S.info(J.name)) / c.E;
+                            g.bytes[p] = g.stride[p];   // (a fused gate_up: gate then up, as in a slot)
+                            g.dst[p] = dst;
+                        }
+                        ik2::ssd::Store::Cfg sc;
+                        sc.budget = (size_t) cache_b;
+                        sc.readers = getenv("IK2_SSD_READERS") ? std::max(1, std::atoi(getenv("IK2_SSD_READERS"))) : 8;
+                        sc.direct = !(getenv("IK2_SSD_DIRECT") && !std::atoi(getenv("IK2_SSD_DIRECT")));
+                        intptr_t dev_off = 0;
+                        sc.on_alloc = [&dev_off](void* p, size_t n) {
+                            if (cudaHostRegister(p, n, cudaHostRegisterPortable | cudaHostRegisterMapped) != cudaSuccess) {
+                                cudaGetLastError();
+                                return false;
+                            }
+                            void* dp = nullptr;
+                            if (cudaHostGetDevicePointer(&dp, p, 0) != cudaSuccess || !dp) {
+                                cudaGetLastError();
+                                return false;
+                            }
+                            dev_off = (intptr_t) dp - (intptr_t) p;
+                            return true;
+                        };
+                        sc.on_free = [](void* p, size_t) { cudaHostUnregister(p); };
+                        g_ssd.store = std::make_unique<ik2::ssd::Store>();
+                        std::string err;
+                        if (!g_ssd.store->init(sc, geo, S.paths, err)) die(err);
+                        const unsigned door = cudaHostAllocMapped | cudaHostAllocPortable;
+                        CU(cudaHostAlloc(&g_ssd.job_h, sizeof(ik2::ssd::SsdJob), door));
+                        CU(cudaHostAlloc(&g_ssd.done_h, sizeof(ik2::ssd::SsdDone), door));
+                        CU(cudaHostAlloc(&g_ssd.ahead_h, sizeof(ik2::ssd::SsdAhead), door));
+                        std::memset(g_ssd.job_h, 0, sizeof(ik2::ssd::SsdJob));
+                        std::memset(g_ssd.done_h, 0, sizeof(ik2::ssd::SsdDone));
+                        std::memset(g_ssd.ahead_h, 0, sizeof(ik2::ssd::SsdAhead));
+                        CU(cudaHostGetDevicePointer((void**) &g_ssd.box.job, g_ssd.job_h, 0));
+                        CU(cudaHostGetDevicePointer((void**) &g_ssd.box.done, g_ssd.done_h, 0));
+                        CU(cudaHostGetDevicePointer((void**) &g_ssd.box.ahead, g_ssd.ahead_h, 0));
+                        g_ssd.ahead_n = std::clamp(getenv("IK2_SSD_AHEAD") ? std::atoi(getenv("IK2_SSD_AHEAD")) : c.K, 0,
+                                                   ik2::ssd::kAheadMax);
+                        g_ssd.server = std::make_unique<ik2::ssd::Server>(
+                            *g_ssd.store, (ik2::ssd::SsdJob*) g_ssd.job_h, (ik2::ssd::SsdDone*) g_ssd.done_h,
+                            (ik2::ssd::SsdAhead*) g_ssd.ahead_h, [](int l, int e) { return ssd_disk(l, e); }, dev_off);
+                        std::printf("ssd tier: a read cache of %zu experts (%.2f GiB, pinned), %d reader threads, %s reads; "
+                                    "the lookahead %d guesses a visit\n", g_ssd.store->slots(), g_ssd.store->bytes() / GiB,
+                                    sc.readers, sc.direct ? "unbuffered (O_DIRECT)" : "buffered", g_ssd.ahead_n);
+                    }
+                }
+            }
 #ifdef _WIN32
             SYSTEM_INFO si{};
             GetSystemInfo(&si);
@@ -9383,6 +9628,19 @@ int main(int argc, char** argv) {
             for (auto& t : th) t.join();
             if (fails) die("the offload path: the experts the tier does not hold could not be pinned (IK2_PIN_ALL=1: "
                            "every expert pinned at the load)");
+#ifndef _WIN32
+            if (g_ssd.on) {   // (the SSD tier: the fetch finds an expert through the table - null for one on disk)
+                g_offs.tab = true;
+                g_offs.htab_h.assign((size_t) c.n_layer * c.E, nullptr);
+                for (int l = 0; l < c.n_layer; ++l)
+                    for (int e = 0; e < c.E; ++e)
+                        if (!M.L[l].nopin[e])
+                            g_offs.htab_h[(size_t) l * c.E + e] = (const uint8_t*) pin.blocks[l].ptr + (size_t) e * M.L[l].slot_bytes;
+                g_offs.htab_d = dalloc<const uint8_t*>(g_offs.htab_h.size());
+                CU(cudaMemcpy(g_offs.htab_d, g_offs.htab_h.data(), g_offs.htab_h.size() * sizeof(void*),
+                              cudaMemcpyHostToDevice));
+            }
+#endif
             double anon = 0;
 #ifdef _WIN32
             {   // (the process's private commit - what it takes of the RAM and the page file)
@@ -9461,6 +9719,7 @@ int main(int argc, char** argv) {
         if (lw != "0") {
             g_lane = lane_init(M, lw, getenv("IK2_LANE_THREADS") ? std::atoi(getenv("IK2_LANE_THREADS")) : -1);
             if (!g_lane) std::printf("lane parity: off - an expert format the exact lane does not have\n");
+            if (g_lane && g_ssd.on) g_offs.lane->set_source(&g_ssd_src);   // (its experts on disk: the read cache's)
         }
         if (g_lane && lw == "auto") {
             // a visit's expected misses from the tier's share of the profile's picks (all picks' share of the bytes
@@ -11210,6 +11469,14 @@ int main(int argc, char** argv) {
         CU(cudaStreamSynchronize(g_s));
         std::printf("windows of 2 .. %d tokens recorded in %.2f s\n", kBlockMax, now() - tw);
     }
+    if (g_ssd.on) {   // (the read cache's counters at the generation's start: its own figures below)
+        const auto& sc = g_ssd.store->counts();
+        const long long v[6] = {sc.asks.load(), sc.hits.load(), sc.guess_used.load(), sc.reads.load(), sc.bytes.load(),
+                                sc.wait_ns.load()};
+        std::copy(v, v + 6, g_ssd.c0);
+        std::printf("ssd tier, the prompt: %llu experts from disk, %.2f GiB read, %.2f s waited for\n", g_ssd.pf_disk,
+                    sc.bytes.load() / 1073741824.0, sc.wait_ns.load() * 1e-9);
+    }
     // greedy generation
     g_pf = Prof{};
     std::vector<int> out;
@@ -11488,6 +11755,24 @@ int main(int argc, char** argv) {
         if (g_lane)
             std::printf("lane: %.0f / %.0f us an expert as measured (NVFP4 / Q8_0)\n", g_offs.lane->us_expert(0),
                         g_offs.lane->us_expert(1));
+        if (g_ssd.on) {
+            const auto& sc = g_ssd.store->counts();
+            const double toks = oc.picks ? (double) oc.picks / ((double) M.c.n_visit * M.c.K) : 0.0;
+            const long long* z = g_ssd.c0;
+            const long long asks = sc.asks.load() - z[0], hits = sc.hits.load() - z[1], gu = sc.guess_used.load() - z[2],
+                            rd = sc.reads.load() - z[3], by = sc.bytes.load() - z[4], wn = sc.wait_ns.load() - z[5];
+            std::printf("ssd tier, the generation: %.1f%% of the picks on disk (%llu: %llu fetched through the reader, "
+                        "%llu on the lane; %llu reader errors); the read cache: %lld asks - %lld hits, %lld read ahead "
+                        "on a guess, %lld read on demand; %lld experts read in all (%.2f GiB, %.1f MiB a token), %.2f s "
+                        "waited for\n",
+                        oc.picks ? 100.0 * oc.disk / oc.picks : 0.0, oc.disk, (unsigned long long) g_ssd.server->experts(),
+                        g_lane ? g_offs.lane->disk_experts() : 0ull, oc.disk_err, asks, hits, gu, asks - hits - gu, rd,
+                        by / 1073741824.0, toks > 0 ? by / 1048576.0 / toks : 0.0, wn * 1e-9);
+            std::printf("ssd tier, since load: %lld guesses (%lld wasted, %lld dropped unread), %.0f%% of the bytes "
+                        "unbuffered, %lld reads failed\n", (long long) sc.guesses.load(), (long long) sc.guess_wasted.load(),
+                        (long long) sc.guess_dropped.load(),
+                        sc.bytes.load() ? 100.0 * sc.direct_bytes.load() / sc.bytes.load() : 0.0, (long long) sc.failed.load());
+        }
         if (g_lend.on)
             std::printf("kv lending: %zu experts lent now (from position %d up), %llu copied and %llu given back in all; "
                         "lending %.2f s of host time\n", g_lend.slots.size(),
@@ -11506,5 +11791,6 @@ int main(int argc, char** argv) {
     pop_dump();
     g_cpu.reset();
     g_offs.lane.reset();
+    if (g_ssd.on) ssd_reap(true), g_ssd.server.reset(), g_ssd.store.reset();
     return 0;
 }

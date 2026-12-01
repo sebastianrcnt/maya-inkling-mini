@@ -12,6 +12,8 @@
 #include <cstdint>
 #include <cuda_runtime.h>
 
+#include "ik2_ssd_box.h"
+
 namespace ik2::k {
 
 constexpr int kOffMaxK = 16;   // routed experts a token (Mini: 8)
@@ -41,6 +43,8 @@ struct OffCount {
     uint32_t seq;
     uint32_t pad;
     unsigned long long picks, tier, stage, fetched, bytes, cpu;
+    // (the SSD tier: misses on disk - neither in VRAM nor pinned in RAM - and the reader's failures)
+    unsigned long long disk, disk_err;
 };
 
 // ---- the lane-parity mode (IK2_LANE): every expert in ik2_exact.h's arithmetic, so the CPU lane can take misses too
@@ -80,10 +84,14 @@ struct LaneState {
 /// off_fetch_plan with the CPU lane beside the fetch: each miss not in staging fetched or given to the lane, the split
 /// the one the costs (fmt: the layer's) say finishes first; the lane's picks get cls 1 (the GPU skips them), the
 /// others cls 0.  x [C] (the experts' input), sg / su [K] (route_token's) go into the job.  One warp.
+///
+/// The SSD tier (box.job set; the experts' table, hstride 0, null for an expert on disk): a miss on disk goes to the
+/// lane (the lane reads it - the split counts it there) unless every miss is fetched (cost->force 1), then it is
+/// read as off_fetch_plan's are.  ebytes: an expert's bytes (the counters).
 void off_lane_plan(const uint8_t** blob, const int* top, int K, int key0, const uint8_t* host, size_t hstride,
                    OffStage st, OffFetch* fl, OffCount* cnt, uint32_t* heat, const LaneCost* cost, int fmt,
                    const float* x, int C, const float* sg, const float* su, int layer, LaneJob* job, LaneState* ls,
-                   int* cls, cudaStream_t s);
+                   int* cls, cudaStream_t s, ik2::ssd::SsdBox box = {}, size_t ebytes = 0);
 /// h [K][F] = swiglu(gate . x sg, up . x su) for the slots of cls 0 (ik2_exact.h's sums; gate and up of type ty, up at
 /// eb0 after gate)
 void off_gate_up_x(const uint8_t* const* blob, const int* cls, int K, int ty, size_t eb0, const float* x, int C, int F,
@@ -98,8 +106,17 @@ void off_lane_wait(LaneState* ls, const LaneDone* done, int C, float* y, cudaStr
 /// reused, else the clock's next slot that the visit does not use is taken and the expert listed for the copy.
 /// host: the layer's pinned experts as the device sees them (expert e at host + e * hstride), key0 = layer * E.
 /// heat (null: not counted): heat[key0 + top[i]] += 1.  One launch of one warp.
+/// The SSD tier (box.job set; hstride 0, the table's entry null for an expert on disk): the visit's copies from disk
+/// posted to the host's reader (box.job, its layer), waited for (box.done: each one's bytes in a pinned slot of the
+/// read cache), then copied as the others are.  ebytes: an expert's bytes (the counters).
 void off_fetch_plan(const uint8_t** blob, const int* top, int K, int key0, const uint8_t* host, size_t hstride,
-                    OffStage st, OffFetch* fl, OffCount* cnt, uint32_t* heat, cudaStream_t s);
+                    OffStage st, OffFetch* fl, OffCount* cnt, uint32_t* heat, cudaStream_t s,
+                    ik2::ssd::SsdBox box = {}, int layer = 0, size_t ebytes = 0);
+/// The SSD tier's lookahead: the next visit's layer's router (router16 [E][C] FP16, probs_b its selection bias) on
+/// this visit's input x, its n most likely experts (sigmoid + bias, as route_token picks) posted in box.ahead for the
+/// reader to start on.  One block.
+void off_ahead(const uint16_t* router16, const float* probs_b, int E, const float* x, int C, int n, int layer,
+               ik2::ssd::SsdBox box, cudaStream_t s);
 /// off_fetch_plan for a verify window (drafting on the offload path): the window's picks grouped by expert
 /// (group_route's blob / n / row [S][GM], top [S] the picks) - a group the tier does not hold found in staging or
 /// listed for one copy, its blob filled.  fl [n_fl]: the copies in runs of kOffMaxK (an off_fetch_copy each);

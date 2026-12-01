@@ -253,12 +253,13 @@ Server::~Server() {
 int Server::threads() const { return lane_->threads() + 1; }
 double Server::us_expert(int fmt) const { return us_[fmt & 1].load(); }
 
-void Server::compute(int layer, const int* e, const float* sg, const float* su, int n, const float* xin, float* y) {
+void Server::compute(int layer, const uint8_t* const* bases, const int* row, const float* sg, const float* su, int n,
+                     const float* xin, float* y) {
     const LayerW& Ly = L_[(size_t) layer];
     const int pg = (F_ + kGuRows - 1) / kGuRows, pd = (C_ + kDownRows - 1) / kDownRows;
     lane_->parallel_for(n * pg, [&](int p) {
         const int k = p / pg, r0 = (p % pg) * kGuRows, r1 = std::min(F_, r0 + kGuRows);
-        const uint8_t* base = Ly.base + (size_t) e[k] * Ly.stride;
+        const uint8_t* base = bases[k];
         float g[kGuRows], u[kGuRows];
         rows(Ly.ty_gu, base, C_, r0, r1, xin, g);
         rows(Ly.ty_gu, base + Ly.off_up, C_, r0, r1, xin, u);
@@ -268,17 +269,20 @@ void Server::compute(int layer, const int* e, const float* sg, const float* su, 
     });
     lane_->parallel_for(n * pd, [&](int p) {
         const int k = p / pd, r0 = (p % pd) * kDownRows, r1 = std::min(C_, r0 + kDownRows);
-        const uint8_t* base = Ly.base + (size_t) e[k] * Ly.stride + Ly.off_down;
-        rows(Ly.ty_d, base, F_, r0, r1, h_.data() + (size_t) k * F_, y + (size_t) k * C_ + r0);
+        const uint8_t* base = bases[k] + Ly.off_down;
+        rows(Ly.ty_d, base, F_, r0, r1, h_.data() + (size_t) k * F_, y + (size_t) row[k] * C_ + r0);
     });
 }
 
 double Server::time_experts(int layer, const int* e, int n, const float* xin, int reps) {
     std::vector<float> sg((size_t) n, 1.0f), y((size_t) n * C_);
+    std::vector<const uint8_t*> b((size_t) n);
+    std::vector<int> row((size_t) n);
+    for (int i = 0; i < n; ++i) b[(size_t) i] = L_[(size_t) layer].base + (size_t) e[i] * L_[(size_t) layer].stride, row[(size_t) i] = i;
     double best = 1e30;
     for (int r = 0; r < reps; ++r) {
         const auto t0 = std::chrono::steady_clock::now();
-        compute(layer, e, sg.data(), sg.data(), n, xin, y.data());
+        compute(layer, b.data(), row.data(), sg.data(), sg.data(), n, xin, y.data());
         best = std::min(best, std::chrono::duration<double, std::micro>(std::chrono::steady_clock::now() - t0).count());
     }
     return best / n;
@@ -292,8 +296,48 @@ void Server::run(uint32_t seq) {
     float sg[k::kOffMaxK], su[k::kOffMaxK];
     for (int i = 0; i < n; ++i) e[i] = J->e[i], sg[i] = J->sg[i], su[i] = J->su[i];
     const auto t0 = std::chrono::steady_clock::now();
-    compute(layer, e, sg, su, n, (const float*) (job_ + k::kLaneJobX), (float*) (done_ + k::kLaneDoneY));
-    const double us = std::chrono::duration<double, std::micro>(std::chrono::steady_clock::now() - t0).count();
+    const float* xj = (const float*) (job_ + k::kLaneJobX);
+    float* yj = (float*) (done_ + k::kLaneDoneY);
+    const LayerW& LW = L_[(size_t) layer];
+    double wj = 0;   // (this job's wait for reads: not the lane's time an expert)
+    const uint8_t* b[k::kOffMaxK];
+    int row[k::kOffMaxK];
+    if (!src_) {
+        for (int i = 0; i < n; ++i) b[i] = LW.base + (size_t) e[i] * LW.stride, row[i] = i;
+        compute(layer, b, row, sg, su, n, xj, yj);
+    } else {
+        // (the SSD tier: the reads of the experts on disk started first, the ones in host memory computed while they
+        //  run, then the ones read; each expert's rows its own, so the order changes no bit)
+        int hold[k::kOffMaxK], nh = 0, dk[k::kOffMaxK], nd = 0;
+        float sgh[k::kOffMaxK], suh[k::kOffMaxK];
+        for (int i = 0; i < n; ++i) {
+            hold[i] = src_->start(layer, e[i]);
+            if (hold[i] < 0) b[nh] = LW.base + (size_t) e[i] * LW.stride, row[nh] = i, sgh[nh] = sg[i], suh[nh] = su[i], ++nh;
+            else dk[nd++] = i;
+        }
+        if (nh) compute(layer, b, row, sgh, suh, nh, xj, yj);
+        if (nd) {
+            const auto tw = std::chrono::steady_clock::now();
+            int m = 0;
+            for (int j = 0; j < nd; ++j) {
+                const int i = dk[j];
+                const uint8_t* p = src_->ready(hold[i]);
+                if (!p) {   // (a read failed: zeros, said once - the answer is not the model's then)
+                    static std::atomic<bool> said{false};
+                    if (!said.exchange(true)) std::fprintf(stderr, "maya-ik2: the SSD tier could not read an expert\n");
+                    std::memset(yj + (size_t) i * C_, 0, (size_t) C_ * 4);
+                    continue;
+                }
+                b[m] = p, row[m] = i, sgh[m] = sg[i], suh[m] = su[i], ++m;
+            }
+            wj = std::chrono::duration<double, std::micro>(std::chrono::steady_clock::now() - tw).count();
+            wait_us_.store(wait_us_.load() + wj);
+            if (m) compute(layer, b, row, sgh, suh, m, xj, yj);
+            for (int j = 0; j < nd; ++j) src_->end(hold[dk[j]]);
+            n_disk_.fetch_add((unsigned long long) nd);
+        }
+    }
+    const double us = std::chrono::duration<double, std::micro>(std::chrono::steady_clock::now() - t0).count() - wj;
     const int fmt = L_[(size_t) layer].ty_gu == x::kNVFP4 ? 0 : 1;
     if (n > 0 && n <= k::kOffMaxK) {   // (IK2_LANE_LOG: a job's time by its size)
         Hist& hh = hist_[(size_t) n - 1];
